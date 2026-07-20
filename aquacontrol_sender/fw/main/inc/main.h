@@ -1,7 +1,7 @@
 #ifndef __MAIN_H__
 #define __MAIN_H__
 
-#define PRODUCTION_MODE 0
+#define PRODUCTION_MODE 1
 
 #include <inttypes.h>
 #include <stdio.h>

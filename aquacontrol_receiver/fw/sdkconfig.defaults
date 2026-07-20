@@ -16,4 +16,5 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=10240
 
 # mbedtls heap optimizations
 CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
-CONFIG_MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH=y
+# Disable variable SSL buffer length so Cloudflare 16KB TLS records are not truncated
+# CONFIG_MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH is not set

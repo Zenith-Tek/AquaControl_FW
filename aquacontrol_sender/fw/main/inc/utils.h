@@ -40,4 +40,10 @@ void power_lora_only_on(void);
 void power_peripherals_on(void);
 void power_peripherals_off(void);
 
+void init_sender_nvs(void);
+void load_sender_debug_modes_from_nvs(uint8_t *full_debug, uint8_t *log_debug);
+void save_sender_debug_modes_to_nvs(uint8_t full_debug, uint8_t log_debug);
+void load_ble_pending_from_nvs(uint8_t *ble_pending);
+void save_ble_pending_to_nvs(uint8_t ble_pending);
+
 #endif

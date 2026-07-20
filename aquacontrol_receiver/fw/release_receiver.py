@@ -22,8 +22,19 @@ def create_release():
         return
 
     # 2. Get Version Info from User
-    version = input("Enter new version number (e.g., 2.0.1): ").strip()
+    version = input("Enter new version number (e.g., 2.0.4): ").strip()
     description = input("Enter update description: ").strip()
+
+    # Update main.h so compiled binary contains matching APP_VERSION
+    main_h_path = os.path.join("main", "inc", "main.h")
+    if os.path.exists(main_h_path):
+        with open(main_h_path, "r") as f:
+            content = f.read()
+        import re
+        new_content = re.sub(r'#define APP_VERSION ".*?"', f'#define APP_VERSION "{version}"', content)
+        with open(main_h_path, "w") as f:
+            f.write(new_content)
+        print(f"Updated {main_h_path} to APP_VERSION '{version}'")
 
     # Create a safe filename
     clean_version = version.replace(".", "_")

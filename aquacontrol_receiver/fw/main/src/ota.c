@@ -63,7 +63,8 @@ void ota_task(void *pvParameter) {
         .crt_bundle_attach = esp_crt_bundle_attach,
         .keep_alive_enable = true,
         .timeout_ms = 60000,
-        .buffer_size = 10240,
+        .buffer_size = 8192,
+        .buffer_size_tx = 4096,
     };
     esp_https_ota_config_t ota_config = { .http_config = &config };
 

@@ -70,7 +70,7 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
             {
                 .uuid = &ota_data_uuid.u,
                 .access_cb = ota_data_cb,
-                .flags = BLE_GATT_CHR_F_WRITE_NO_RSP,
+                .flags = BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE,
             },
             {
                 0, // No more characteristics in this service
@@ -168,8 +168,10 @@ static void handle_ota_control(uint8_t cmd) {
             return;
         }
         g_ota_state = OTA_STATE_FINISHED;
-        ESP_LOGI(TAG_BLE, "OTA Complete! Total bytes: %lu. Rebooting...", (unsigned long)g_total_bytes_written);
+        ESP_LOGI(TAG_BLE, "OTA Complete! Total bytes: %lu. Rebooting into new firmware...", (unsigned long)g_total_bytes_written);
         
+        extern uint8_t rtc_ble_enable_pending;
+        rtc_ble_enable_pending = 0;
         vTaskDelay(pdMS_TO_TICKS(1000));
         esp_restart();
     } 

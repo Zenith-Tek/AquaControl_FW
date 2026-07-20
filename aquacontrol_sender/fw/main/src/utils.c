@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "utils.h"
 #include "esp_adc/adc_oneshot.h"
+#include "main.h"
 
 float ultrasonic_data = 0.0f;
 struct timeval sleep_enter_time;
@@ -269,8 +270,23 @@ static void isolate_unused_gpios(void)
     gpio_set_pull_mode(GPIO_NUM_2, GPIO_FLOATING);
 }
 
+
+
+extern uint8_t rtc_full_debug_mode;
+
 void deepsleep(uint32_t sleep_time_sec)
 {
+    if (rtc_full_debug_mode) {
+        ESP_LOGW(TAG, "FULL DEBUG MODE ACTIVE (via DB). Bypassing deep sleep. Delaying %lu seconds...", (unsigned long)sleep_time_sec);
+        vTaskDelay(pdMS_TO_TICKS(sleep_time_sec * 1000));
+        return;
+    }
+#if !PRODUCTION_MODE
+    ESP_LOGW(TAG, "DEBUG MODE ACTIVE (PRODUCTION_MODE=0). Bypassing deep sleep. Delaying %lu seconds...", (unsigned long)sleep_time_sec);
+    vTaskDelay(pdMS_TO_TICKS(sleep_time_sec * 1000));
+    return;
+#endif
+
     struct timeval now;
     gettimeofday(&now, NULL);
     int sleep_time_ms = (now.tv_sec - sleep_enter_time.tv_sec) * 1000 + (now.tv_usec - sleep_enter_time.tv_usec) / 1000;
@@ -291,4 +307,67 @@ void deepsleep(uint32_t sleep_time_sec)
 
     isolate_unused_gpios();
     esp_deep_sleep_start();
+}
+
+void init_sender_nvs(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "NVS Init failed: %s", esp_err_to_name(err));
+    }
+}
+
+void load_sender_debug_modes_from_nvs(uint8_t *full_debug, uint8_t *log_debug)
+{
+    nvs_handle_t nvs_h;
+    if (nvs_open("sender_cfg", NVS_READONLY, &nvs_h) == ESP_OK) {
+        uint8_t val = 0;
+        if (nvs_get_u8(nvs_h, "full_debug", &val) == ESP_OK) {
+            *full_debug = val;
+        }
+        val = 0;
+        if (nvs_get_u8(nvs_h, "log_debug", &val) == ESP_OK) {
+            *log_debug = val;
+        }
+        nvs_close(nvs_h);
+    }
+}
+
+void save_sender_debug_modes_to_nvs(uint8_t full_debug, uint8_t log_debug)
+{
+    nvs_handle_t nvs_h;
+    if (nvs_open("sender_cfg", NVS_READWRITE, &nvs_h) == ESP_OK) {
+        nvs_set_u8(nvs_h, "full_debug", full_debug);
+        nvs_set_u8(nvs_h, "log_debug", log_debug);
+        nvs_commit(nvs_h);
+        nvs_close(nvs_h);
+        ESP_LOGI(TAG, "Saved debug modes to NVS -> FullDebug: %d, LogDebug: %d", full_debug, log_debug);
+    }
+}
+
+void load_ble_pending_from_nvs(uint8_t *ble_pending)
+{
+    nvs_handle_t nvs_h;
+    if (nvs_open("sender_cfg", NVS_READONLY, &nvs_h) == ESP_OK) {
+        uint8_t val = 0;
+        if (nvs_get_u8(nvs_h, "ble_pending", &val) == ESP_OK) {
+            *ble_pending = val;
+        }
+        nvs_close(nvs_h);
+    }
+}
+
+void save_ble_pending_to_nvs(uint8_t ble_pending)
+{
+    nvs_handle_t nvs_h;
+    if (nvs_open("sender_cfg", NVS_READWRITE, &nvs_h) == ESP_OK) {
+        nvs_set_u8(nvs_h, "ble_pending", ble_pending);
+        nvs_commit(nvs_h);
+        nvs_close(nvs_h);
+        ESP_LOGI(TAG, "Saved ble_pending to NVS -> %d", ble_pending);
+    }
 }

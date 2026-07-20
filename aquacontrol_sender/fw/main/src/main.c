@@ -20,6 +20,8 @@ RTC_DATA_ATTR uint32_t rtc_last_tx_timestamp = 0;
 RTC_DATA_ATTR uint8_t rtc_consecutive_changes = 0;
 RTC_DATA_ATTR int rtc_last_ack_rssi = -95;
 RTC_DATA_ATTR uint8_t rtc_ble_enable_pending = 0;
+RTC_DATA_ATTR uint8_t rtc_full_debug_mode = 0;
+RTC_DATA_ATTR uint8_t rtc_log_debug_mode = 0;
 struct timeval tv;
 static uint8_t g_sender_reboot_reason_flag = 0;
 
@@ -122,9 +124,10 @@ static bool is_channel_busy(void) {
 void task_tx(void *pvParameters) {
   ESP_LOGI(pcTaskGetName(NULL), "Start");
 
-  // 1. Check battery percentage first to see if we should enter emergency low
-  // power shutdown
-  uint8_t batt = read_battery_percentage();
+  while (1) {
+    // 1. Check battery percentage first to see if we should enter emergency low
+    // power shutdown
+    uint8_t batt = read_battery_percentage();
   uint8_t solar_volt_x10 = read_solar_voltage();
 
   if (batt < 10) {
@@ -150,9 +153,12 @@ void task_tx(void *pvParameters) {
     payload.distance_cm = -1.0f; // Invalid/emergency indicator
     payload.battery_percent = batt;
     payload.solar_voltage_x10 = solar_volt_x10;
-    payload.flags =
-        1 | (g_sender_reboot_reason_flag
-             << 1); // flag bit 0 = low battery, bits 1-3 = reboot reason
+    payload.flags = 1 |
+                    ((g_sender_reboot_reason_flag & 0x07) << 1) |
+                    ((rtc_full_debug_mode ? 1 : 0) << 4) |
+                    ((rtc_log_debug_mode ? 1 : 0) << 5);
+    payload.fw_version_major = SENDER_FW_VERSION_MAJOR;
+    payload.fw_version_minor = SENDER_FW_VERSION_MINOR;
 
     esp_fill_random(packet.iv, 12);
 
@@ -274,8 +280,12 @@ void task_tx(void *pvParameters) {
   payload.distance_cm = dist;
   payload.battery_percent = batt;
   payload.solar_voltage_x10 = solar_volt_x10;
-  payload.flags =
-      (g_sender_reboot_reason_flag << 1); // bits 1-3 = reboot reason
+  payload.flags = 0 |
+                  ((g_sender_reboot_reason_flag & 0x07) << 1) |
+                  ((rtc_full_debug_mode ? 1 : 0) << 4) |
+                  ((rtc_log_debug_mode ? 1 : 0) << 5);
+  payload.fw_version_major = SENDER_FW_VERSION_MAJOR;
+  payload.fw_version_minor = SENDER_FW_VERSION_MINOR;
 
   esp_fill_random(packet.iv, 12);
 
@@ -309,7 +319,7 @@ void task_tx(void *pvParameters) {
   lora_receive();
   bool ack_received = false;
   secure_ack_packet_t ack_packet;
-  int rx_timeout = 50; // ms
+  int rx_timeout = 400; // ms (Allows 120ms LoRa Time-on-Air + Receiver processing)
   while (rx_timeout > 0) {
     if (lora_received()) {
       int rx_len =
@@ -319,8 +329,8 @@ void task_tx(void *pvParameters) {
         break;
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(5));
-    rx_timeout -= 5;
+    vTaskDelay(pdMS_TO_TICKS(10));
+    rx_timeout -= 10;
   }
 
   if (ack_received) {
@@ -349,16 +359,36 @@ void task_tx(void *pvParameters) {
       // Record last RSSI
       rtc_last_ack_rssi = lora_packet_rssi();
 
+      uint8_t new_full_debug = (ack_payload.flags & 0x02) ? 1 : 0;
+      uint8_t new_log_debug  = (ack_payload.flags & 0x04) ? 1 : 0;
+
+      if (new_full_debug != rtc_full_debug_mode || new_log_debug != rtc_log_debug_mode) {
+        rtc_full_debug_mode = new_full_debug;
+        rtc_log_debug_mode  = new_log_debug;
+        save_sender_debug_modes_to_nvs(rtc_full_debug_mode, rtc_log_debug_mode);
+      }
+
+      if (rtc_full_debug_mode || rtc_log_debug_mode) {
+        esp_log_level_set("*", ESP_LOG_INFO);
+      } else {
+#if PRODUCTION_MODE
+        esp_log_level_set("*", ESP_LOG_NONE);
+#endif
+      }
+
       ESP_LOGI(pcTaskGetName(NULL),
                "Decrypted ACK -> Motor: %d, AutoControl: %d, RSSI: %d dBm, "
-               "Flags: %02X",
+               "Flags: %02X (BLE: %d, FullDebug: %d, LogDebug: %d)",
                rtc_motor_state, rtc_auto_control, rtc_last_ack_rssi,
-               ack_payload.flags);
+               ack_payload.flags,
+               (ack_payload.flags & 0x01) ? 1 : 0,
+               rtc_full_debug_mode,
+               rtc_log_debug_mode);
 
       if (ack_payload.flags & 0x01) {
-        rtc_ble_enable_pending = 1;
+        save_ble_pending_to_nvs(1);
         ESP_LOGW(pcTaskGetName(NULL),
-                 "BLE OTA mode requested! Restarting into BLE mode...");
+                 "BLE OTA mode requested! Saved to NVS and restarting into BLE mode...");
         vTaskDelay(pdMS_TO_TICKS(100));
         esp_restart();
       }
@@ -371,7 +401,7 @@ void task_tx(void *pvParameters) {
     rtc_missed_acks++;       // Increment missed ACK counter
     rtc_last_ack_rssi = -95; // Reset to max power on error
     ESP_LOGW(pcTaskGetName(NULL),
-             "No ACK received within 50ms (Consecutive missed: %lu)",
+             "No ACK received within 400ms (Consecutive missed: %lu)",
              (unsigned long)rtc_missed_acks);
   }
 
@@ -441,21 +471,30 @@ calculate_sleep:
   ESP_LOGI(pcTaskGetName(NULL), "Entering deep sleep for %lu seconds...",
            (unsigned long)sleep_time_sec);
   deepsleep(sleep_time_sec);
-
-  // In case deep sleep fails
-  while (1) {
-    vTaskDelay(1);
   }
 }
 
 void app_main(void) {
-#if PRODUCTION_MODE
-  esp_log_level_set("*", ESP_LOG_NONE);
-#else
-  ESP_LOGE(pcTaskGetName(NULL), "DEBUG MODE ACTIVE");
-#endif
+  init_sender_nvs();
+  load_sender_debug_modes_from_nvs(&rtc_full_debug_mode, &rtc_log_debug_mode);
 
-  if (rtc_ble_enable_pending == 1) {
+  uint8_t ble_pending = 0;
+  load_ble_pending_from_nvs(&ble_pending);
+
+  if (rtc_full_debug_mode || rtc_log_debug_mode) {
+    esp_log_level_set("*", ESP_LOG_INFO);
+    ESP_LOGW("APP", "RESTORED DEBUG MODE FROM NVS (FullDebug: %d, LogDebug: %d)", rtc_full_debug_mode, rtc_log_debug_mode);
+  } else {
+#if PRODUCTION_MODE
+    esp_log_level_set("*", ESP_LOG_NONE);
+#else
+    esp_log_level_set("*", ESP_LOG_INFO);
+#endif
+  }
+
+  if (ble_pending == 1) {
+    save_ble_pending_to_nvs(0);
+    ESP_LOGW("APP", "BLE OTA mode pending flag detected from NVS! Launching BLE OTA...");
     start_ble_ota_mode();
   }
 
