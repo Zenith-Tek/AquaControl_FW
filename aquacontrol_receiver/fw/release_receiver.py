@@ -22,7 +22,11 @@ def create_release():
         return
 
     # 2. Get Version Info from User
-    version = input("Enter new version number (e.g., 2.0.4): ").strip()
+    version = input("Enter new version number (e.g., 2.0.6): ").strip()
+    while not version:
+        print("Version number cannot be empty!")
+        version = input("Enter new version number (e.g., 2.0.6): ").strip()
+
     description = input("Enter update description: ").strip()
 
     # Update main.h so compiled binary contains matching APP_VERSION
@@ -36,11 +40,19 @@ def create_release():
             f.write(new_content)
         print(f"Updated {main_h_path} to APP_VERSION '{version}'")
 
+    # 3. Automatically rebuild project so build/lora.bin has updated version embedded
+    print("Building fresh firmware binary with idf.py build...")
+    import subprocess
+    ret = subprocess.run(["idf.py", "build"])
+    if ret.returncode != 0:
+        print("Error: 'idf.py build' failed! Please fix build errors before releasing.")
+        return
+
     # Create a safe filename
     clean_version = version.replace(".", "_")
     new_filename = f"lora_receiver_v{clean_version}.bin"
     
-    # 3. Create a local copy in a 'releases' folder
+    # Create a local copy in a 'releases' folder
     if not os.path.exists("releases"):
         os.makedirs("releases")
     

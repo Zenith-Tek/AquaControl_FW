@@ -12,6 +12,8 @@
 int motor_state;
 int auto_control;
 volatile bool g_sender_ble_enable_req = false;
+volatile bool g_sender_full_debug_req = false;
+volatile bool g_sender_log_debug_req = false;
 int auto_on;
 int auto_off;
 int tank_size_cm;
@@ -93,9 +95,7 @@ void read_control_state_from_supabase() {
   char url[256];
   snprintf(
       url, sizeof(url),
-      "%s/rest/v1/"
-      "device_control?select=motor_state,auto_control_enabled,auto_on_enabled,"
-      "auto_off_enabled,tank_size_cm,auto_on_level,auto_off_level,sender_ble_enable&id=eq.1",
+      "%s/rest/v1/device_control?select=*&id=eq.1",
       SUPABASE_URL);
 
   esp_http_client_config_t config = {
@@ -149,6 +149,10 @@ void read_control_state_from_supabase() {
             cJSON_GetObjectItem(first_element, "auto_off_level");
         cJSON *sender_ble_enable_json =
             cJSON_GetObjectItem(first_element, "sender_ble_enable");
+        cJSON *sender_full_debug_json =
+            cJSON_GetObjectItem(first_element, "sender_full_debug");
+        cJSON *sender_log_debug_json =
+            cJSON_GetObjectItem(first_element, "sender_log_debug");
 
         if (cJSON_IsBool(motor_state_json) && cJSON_IsBool(auto_control_json) &&
             cJSON_IsBool(auto_on_json) && cJSON_IsBool(auto_off_json)) {
@@ -165,8 +169,15 @@ void read_control_state_from_supabase() {
           if (cJSON_IsBool(sender_ble_enable_json)) {
             g_sender_ble_enable_req = cJSON_IsTrue(sender_ble_enable_json);
           }
+          if (cJSON_IsBool(sender_full_debug_json)) {
+            g_sender_full_debug_req = cJSON_IsTrue(sender_full_debug_json);
+          }
+          if (cJSON_IsBool(sender_log_debug_json)) {
+            g_sender_log_debug_req = cJSON_IsTrue(sender_log_debug_json);
+          }
 
-          ESP_LOGI(TAG_DB, "[Control Task] Fetched control state from Supabase (BLE Enable: %d)", g_sender_ble_enable_req);
+          ESP_LOGI(TAG_DB, "[Control Task] Fetched control state from Supabase (BLE Enable: %d, Full Debug: %d, Log Debug: %d)",
+                   g_sender_ble_enable_req, g_sender_full_debug_req, g_sender_log_debug_req);
         }
 
       } else {
@@ -473,6 +484,18 @@ static void parse_realtime_payload(cJSON *payload) {
   if (sender_ble_enable_json && cJSON_IsBool(sender_ble_enable_json)) {
     g_sender_ble_enable_req = cJSON_IsTrue(sender_ble_enable_json);
     ESP_LOGW(TAG_DB, "[Realtime Task] REALTIME: Sender BLE Enable -> %d", g_sender_ble_enable_req);
+  }
+
+  cJSON *sender_full_debug_json = cJSON_GetObjectItem(record, "sender_full_debug");
+  if (sender_full_debug_json && cJSON_IsBool(sender_full_debug_json)) {
+    g_sender_full_debug_req = cJSON_IsTrue(sender_full_debug_json);
+    ESP_LOGW(TAG_DB, "[Realtime Task] REALTIME: Sender Full Debug -> %d", g_sender_full_debug_req);
+  }
+
+  cJSON *sender_log_debug_json = cJSON_GetObjectItem(record, "sender_log_debug");
+  if (sender_log_debug_json && cJSON_IsBool(sender_log_debug_json)) {
+    g_sender_log_debug_req = cJSON_IsTrue(sender_log_debug_json);
+    ESP_LOGW(TAG_DB, "[Realtime Task] REALTIME: Sender Log Debug -> %d", g_sender_log_debug_req);
   }
 }
 
@@ -890,6 +913,74 @@ void update_sender_ble_enable_in_supabase(bool enabled) {
     }
   } else {
     ESP_LOGE(TAG_DB, "[Control Task] Failed to update Sender BLE Enable: %s", esp_err_to_name(err));
+  }
+
+  esp_http_client_cleanup(client);
+  cJSON_Delete(root);
+  free(json_string);
+}
+
+void report_sender_ota_status_to_supabase(const char *mac_str, uint8_t major, uint8_t minor) {
+  if (!supabase_is_online()) return;
+  cJSON *root = cJSON_CreateObject();
+  cJSON_AddStringToObject(root, "p_device_id", mac_str);
+  cJSON_AddStringToObject(root, "p_phase", "success");
+  char ver[16];
+  snprintf(ver, sizeof(ver), "v%u.%u", major, minor);
+  cJSON_AddStringToObject(root, "p_to_version", ver);
+  char *body = cJSON_PrintUnformatted(root);
+  supabase_post_rpc("report_ota_status", body);
+  cJSON_Delete(root);
+  free(body);
+  ESP_LOGI(TAG_DB, "[RPC Task] Reported Sender OTA success (%s) to Supabase", ver);
+}
+
+void update_sender_fw_version_in_supabase(const char *fw_version) {
+  if (!supabase_is_online() || !fw_version) return;
+
+  static char last_reported_ver[16] = {0};
+  if (strcmp(last_reported_ver, fw_version) == 0) {
+    return; // Version unchanged, skip HTTP request
+  }
+
+  cJSON *root = cJSON_CreateObject();
+  cJSON_AddStringToObject(root, "sender_fw_version", fw_version);
+  char *json_string = cJSON_PrintUnformatted(root);
+
+  char url[256];
+  snprintf(url, sizeof(url), "%s/rest/v1/device_control?id=eq.1", SUPABASE_URL);
+
+  char bearer[256];
+  snprintf(bearer, sizeof(bearer), "Bearer %s", SUPABASE_ANON_KEY);
+
+  esp_http_client_config_t config = {
+      .url = url,
+      .method = HTTP_METHOD_PATCH,
+      .timeout_ms = 10000,
+      .buffer_size = 4096,
+      .buffer_size_tx = 4096,
+      .crt_bundle_attach = esp_crt_bundle_attach,
+  };
+  esp_http_client_handle_t client = esp_http_client_init(&config);
+  if (!client) {
+    cJSON_Delete(root);
+    free(json_string);
+    return;
+  }
+
+  esp_http_client_set_header(client, "apikey", SUPABASE_ANON_KEY);
+  esp_http_client_set_header(client, "Authorization", bearer);
+  esp_http_client_set_header(client, "Content-Type", "application/json");
+
+  esp_http_client_set_post_field(client, json_string, strlen(json_string));
+
+  esp_err_t err = esp_http_client_perform(client);
+  if (err == ESP_OK) {
+    int status_code = esp_http_client_get_status_code(client);
+    if (status_code == 200 || status_code == 204) {
+      strncpy(last_reported_ver, fw_version, sizeof(last_reported_ver) - 1);
+      ESP_LOGI(TAG_DB, "[Control Task] Updated sender_fw_version to '%s' in device_control", fw_version);
+    }
   }
 
   esp_http_client_cleanup(client);

@@ -1,5 +1,9 @@
+#ifndef __SUPABASE_H__
+#define __SUPABASE_H__
+
 #include <stdio.h>
 #include <string.h>
+#include "main.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -42,11 +46,17 @@ void device_control_task(void *pvParameters);
 void get_mac_address(char *mac_str);
 esp_err_t supabase_post_rpc(const char *function_name, const char *body);
 void check_ota_updates_from_supabase();
-void send_heartbeat_to_supabase(void);
-void supabase_heartbeat_task(void *pvParameters);
-void trigger_heartbeat_now(void);
 extern TaskHandle_t heartbeat_task_handle;
 void supabase_stop_websocket(void);
 extern volatile bool g_ota_in_progress;
 extern volatile bool g_sender_ble_enable_req;
+extern volatile bool g_sender_full_debug_req;
+extern volatile bool g_sender_log_debug_req;
 void update_sender_ble_enable_in_supabase(bool enabled);
+void update_sender_fw_version_in_supabase(const char *fw_version);
+void report_sender_ota_status_to_supabase(const char *mac_str, uint8_t major, uint8_t minor);
+void trigger_heartbeat_now(void);
+void send_heartbeat_to_supabase(void);
+void supabase_heartbeat_task(void *pvParameters);
+
+#endif

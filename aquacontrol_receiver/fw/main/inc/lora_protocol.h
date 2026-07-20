@@ -3,12 +3,17 @@
 
 #include <stdint.h>
 
-// Plaintext data that gets encrypted (6 bytes)
+#define SENDER_FW_VERSION_MAJOR 2
+#define SENDER_FW_VERSION_MINOR 0
+
+// Plaintext data that gets encrypted (8 bytes)
 typedef struct __attribute__((packed)) {
     float distance_cm;
     uint8_t battery_percent;
     uint8_t solar_voltage_x10;
     uint8_t flags;
+    uint8_t fw_version_major;
+    uint8_t fw_version_minor;
 } secure_payload_t;
 
 // The complete physical LoRa packet structure (50 bytes)
