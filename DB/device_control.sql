@@ -10,6 +10,7 @@ create table public.device_control (
   user_id uuid null,
   device_id text null,
   pair_with_sender_id text null,
+  sender_fw_version text null,
   constraint device_control_pkey primary key (id),
   constraint device_control_user_id_fkey foreign KEY (user_id) references auth.users (id) on delete CASCADE
 ) TABLESPACE pg_default;
