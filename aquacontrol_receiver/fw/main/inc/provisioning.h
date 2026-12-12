@@ -14,15 +14,12 @@
 #define PROV_TRANSPORT_SOFTAP               "softap"
 #define QRCODE_BASE_URL                     "https://espressif.github.io/esp-jumpstart/qrcode.html"
 
-// unsigned char trigger_reprovision = 0;
-// char *TAG = "Provisioning";  // or whatever tag you use
-
-extern unsigned char trigger_reprovision;  // declaration only
-
-
-
 void prov_event_handler(void* arg, esp_event_base_t event_base,
                           int32_t event_id, void* event_data);
+// Directly resets Wi-Fi provisioning and reboots (spawns its own task --
+// safe to call from the ReProv button's hold-timer callback). Idempotent:
+// a second call while one is already in flight is a no-op.
+void trigger_reprovision_reset(void);
 void get_device_service_name(char *service_name, size_t max);
 esp_err_t custom_prov_data_handler(uint32_t session_id, const uint8_t *inbuf, ssize_t inlen,
                                           uint8_t **outbuf, ssize_t *outlen, void *priv_data);

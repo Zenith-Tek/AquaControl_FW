@@ -2,6 +2,7 @@
 #define __OTA_H__
 
 #include "cJSON.h"
+#include <stdbool.h>
 
 /**
  * @brief OTA (Over-The-Air firmware update) module.
@@ -37,5 +38,13 @@ void ota_task(void *pvParameter);
  * @param record cJSON object with "version" and "bin_url" string fields.
  */
 void ota_handle_system_control_record(cJSON *record);
+
+/**
+ * @brief Validate that a URL points at our Supabase Storage, over HTTPS.
+ *        Shared by the receiver's own HTTPS OTA and the LoRa sender-firmware
+ *        relay (see zt_lora.c's push_sender_fw_update()) -- one source of
+ *        truth for this security check.
+ */
+bool ota_url_is_trusted(const char *url);
 
 #endif /* __OTA_H__ */

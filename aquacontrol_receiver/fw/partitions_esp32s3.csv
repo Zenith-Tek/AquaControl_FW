@@ -6,3 +6,9 @@ phy_init,   data, phy,     0x11000,  0x1000,
 ota_0,      app,  ota_0,   0x20000,  1536K,
 ota_1,      app,  ota_1,   0x1A0000, 1536K,
 coredump,   data, coredump,0x320000, 64K,
+# Ring buffer for log_retention.c: recent esp_log output, oldest overwritten
+# first. Pullable on demand via the device-logs Supabase Storage bucket.
+# Same 512KB sizing as Display_Audio_Project's audio_board/smart_token_display
+# -- a few hours of history, not a long-term archive; plenty of free flash
+# remains after this (0x3B0000 used of 0x400000 total).
+logs,       data, 0x40,    0x330000, 512K,

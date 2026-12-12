@@ -113,7 +113,7 @@ void ota_task(void *pvParameter) {
  *
  * @return true if the URL is allowed.
  */
-static bool ota_url_is_trusted(const char *url) {
+bool ota_url_is_trusted(const char *url) {
     if (!url) return false;
     /* Must be HTTPS (never plain http for firmware). */
     if (strncmp(url, "https://", 8) != 0) {

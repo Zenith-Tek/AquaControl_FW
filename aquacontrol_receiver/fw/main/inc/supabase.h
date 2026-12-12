@@ -3,6 +3,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdbool.h>
 #include "main.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -40,6 +41,7 @@ extern int auto_off_level;
 void send_data_to_supabase();
 void read_control_state_from_supabase();
 void update_control_state_from_esp32(int new_state);
+void update_auto_control_state_from_esp32(int new_state);
 void sync_sender_bindings_from_supabase();
 void sensor_data_task(void *pvParameters);
 void device_control_task(void *pvParameters);
@@ -52,11 +54,34 @@ extern volatile bool g_ota_in_progress;
 extern volatile bool g_sender_ble_enable_req;
 extern volatile bool g_sender_full_debug_req;
 extern volatile bool g_sender_log_debug_req;
+extern volatile bool g_sender_log_dump_req;
+extern volatile bool g_sender_ota_req;
 void update_sender_ble_enable_in_supabase(bool enabled);
+void update_sender_log_request_in_supabase(bool enabled);
+void update_sender_ota_request_in_supabase(bool enabled);
+const char *get_sender_ota_bin_url(void);
 void update_sender_fw_version_in_supabase(const char *fw_version);
+void update_sender_status_in_supabase(uint8_t battery_percent, float battery_voltage_v, float solar_voltage_v);
 void report_sender_ota_status_to_supabase(const char *mac_str, uint8_t major, uint8_t minor);
+void report_sender_ota_failure_to_supabase(const char *mac_str, uint8_t from_major, uint8_t from_minor,
+                                            const char *reason, int attempts);
 void trigger_heartbeat_now(void);
 void send_heartbeat_to_supabase(void);
 void supabase_heartbeat_task(void *pvParameters);
+void update_receiver_log_request_in_supabase(bool enabled);
+esp_err_t supabase_upload_log_report(const char *error_tag);
+
+// On-demand sender log dump relay: receiver has no flash copy of the
+// sender's retained log, so it buffers the incoming LoRa chunks locally
+// (see zt_lora.c's handle_log_chunk_packet()) and uploads the complete dump
+// here in one short-lived POST once the transfer finishes.
+bool supabase_upload_log_relay_buffer(const uint8_t mac[6], const uint8_t *data, size_t total_bytes);
+
+// LoRa sender firmware push: streams a .bin straight from Supabase Storage
+// into LoRa chunks (see zt_lora.c's push_sender_fw_update()), never
+// buffering the whole file. Reverse of the log relay upload above.
+esp_http_client_handle_t supabase_open_fw_download(const char *url, uint32_t *out_total_bytes);
+int supabase_read_fw_chunk(esp_http_client_handle_t client, uint8_t *buf, size_t max_len);
+void supabase_close_fw_download(esp_http_client_handle_t client);
 
 #endif

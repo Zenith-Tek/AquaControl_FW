@@ -1,5 +1,7 @@
 #include "main.h"
 #include "crash_report.h"
+#include "error_report.h"
+#include "log_retention.h"
 #include "ota.h"
 #include "ota_selftest.h"
 #include "supabase.h"
@@ -32,6 +34,25 @@ void app_main() {
   default:                 G_REBOOT_REASON_STR = "Unknown";             break;
   }
 
+  // Before anything else spawns a task that might use it.
+  net_crypto_mutex_init();
+
+  // Initialize NVS flash before anything that reads/writes it (e.g. LoRa
+  // bindings below), so recovery from flash does not depend on Wi-Fi/
+  // connect_wifi() having run first.
+  esp_err_t nvs_ret = nvs_flash_init();
+  if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES || nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+    ESP_ERROR_CHECK(nvs_flash_erase());
+    nvs_ret = nvs_flash_init();
+  }
+  ESP_ERROR_CHECK(nvs_ret);
+
+  // Start log retention + the error-report hook as early as possible so
+  // boot-time logging gets captured too (pullable later from Supabase
+  // Storage without needing to be physically at the device).
+  log_retention_init();
+  error_report_init();
+
   // Initialize OTA rollback self-test
   ota_selftest_init();
 
@@ -56,11 +77,22 @@ void app_main() {
   }
   initialize_sntp();
   initialise_lora();
-  xTaskCreate(&device_control_task, "Device Control Task", 16384, NULL, 6,
-              NULL);
-  xTaskCreate(&task_rx, "RX", 16384, NULL, 5, NULL);
-  xTaskCreate(&supabase_heartbeat_task, "Supabase Heartbeat Task", 16384, NULL,
-              3, &heartbeat_task_handle);
+  // device_control_task runs at priority 6 -- higher than task_rx's 5 -- so
+  // if left unpinned it can land on the same core as task_rx and preempt it
+  // outright for as long as it runs, regardless of the off-task fixes above.
+  // Pinned to core 0 so it can never contend with task_rx on core 1.
+  xTaskCreatePinnedToCore(&device_control_task, "Device Control Task", 16384,
+                          NULL, 6, NULL, 0);
+  // Pinned to core 1 (away from core 0, where ESP-IDF's WiFi/LWIP stack and
+  // our own heartbeat/control/sensor tasks all run their TLS calls) so the
+  // radio-critical loop isn't preempted by that activity. Even after moving
+  // the known-slow Supabase/NVS calls off task_rx, bursts of short (~100-800ms)
+  // stalls were still observed landing on core 0 whenever those tasks ran
+  // concurrently, which was enough to make the sender miss its 400ms ACK
+  // window for a log-dump chunk.
+  xTaskCreatePinnedToCore(&task_rx, "RX", 16384, NULL, 5, NULL, 1);
+  xTaskCreatePinnedToCore(&supabase_heartbeat_task, "Supabase Heartbeat Task",
+                          16384, NULL, 3, &heartbeat_task_handle, 0);
 }
 
 void print_system_memory_status() {

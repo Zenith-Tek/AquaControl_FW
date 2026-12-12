@@ -9,6 +9,8 @@ set(SRCS
     "src/crash_report.c"
     "src/ota.c"
     "src/ota_selftest.c"
+    "src/log_retention.c"
+    "src/error_report.c"
 )
 
 idf_component_register(SRCS "${SRCS}"

@@ -29,4 +29,27 @@ menu "Application Configuration"
 		help
 			GPIO pin number connected to the physical manual toggle button/switch.
 
-endmenu 
+	config AUTO_SWITCH_GPIO
+		int "Auto Mode Toggle Switch GPIO Number"
+		default 19
+		help
+			GPIO pin number connected to a physical SPDT toggle switch whose
+			resting position (not a momentary press) directly sets Auto Mode
+			on/off. Wire the switch's common to this pin and one throw to
+			GND; the other throw stays open (internal pull-up reads it high).
+
+	config REPROV_GPIO
+		int "Re-provisioning Button GPIO Number"
+		default 15
+		help
+			GPIO pin number connected to the physical re-provisioning button.
+			Holding it down for REPROV_HOLD_MS resets Wi-Fi provisioning and reboots.
+
+	config REPROV_HOLD_MS
+		int "Re-provisioning Button Hold Duration (ms)"
+		default 5000
+		help
+			How long the re-provisioning button must be held down before
+			triggering a provisioning reset.
+
+endmenu

@@ -39,10 +39,15 @@ void connect_wifi()
 
     /* If device is not yet provisioned start provisioning service */
     if (!provision_status) {
-        
         do_provisioning();
-        /* Wait for Wi-Fi connection */
-        xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_EVENT, false, true, portMAX_DELAY);
+        /* Don't block here: provisioning (and the user bringing a phone
+         * onto the SoftAP to send credentials) can take an unbounded time.
+         * Blocking app_main() here previously froze LoRa/relay control for
+         * the entire duration. Return immediately and let the rest of
+         * app_main() start up normally; WIFI_CONNECTED_EVENT is set later
+         * by prov_event_handler() once provisioning completes and an IP is
+         * acquired, and supabase_is_online() picks that up dynamically. */
+        return;
     } else {
         ESP_LOGI(TAG_WIFI, "Already provisioned, starting Wi-Fi STA");
         /* We don't need the manager as device is already provisioned,

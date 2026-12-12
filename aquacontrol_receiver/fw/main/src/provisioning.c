@@ -9,9 +9,40 @@
 // extern char *TAG;
 extern const int WIFI_CONNECTED_EVENT;
 extern EventGroupHandle_t wifi_event_group;
-// extern unsigned char trigger_reprovision;
-unsigned char trigger_reprovision = 0;
 const char *TAG_PROV = "Provisioning";
+
+// Guards against a second overlapping reset -- the ReProv hold-timer can
+// only fire once per hold, but this also protects against any other future
+// caller racing with one already in flight.
+static volatile bool s_reprov_reset_in_progress = false;
+
+static void reprovision_reset_task(void *param) {
+    (void)param;
+    ESP_LOGW(TAG_PROV, "RESETTING PROVISIONING (direct trigger from ReProv button)");
+    // Best-effort: if Wi-Fi is mid-connect/connected, drop it first so
+    // reset_provisioning()'s own internal teardown isn't fighting an active
+    // connection attempt. No-op (and harmless) if already disconnected or
+    // not yet started, which is exactly the case this fixes -- the old
+    // path only ever ran from a WIFI_EVENT_STA_DISCONNECTED that may never
+    // arrive (e.g. while already sitting in provisioning/SoftAP mode).
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    wifi_prov_mgr_reset_provisioning();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
+    vTaskDelete(NULL); // unreachable, esp_restart() does not return
+}
+
+void trigger_reprovision_reset(void) {
+    if (s_reprov_reset_in_progress) {
+        return;
+    }
+    s_reprov_reset_in_progress = true;
+    if (xTaskCreate(reprovision_reset_task, "reprov_reset", 4096, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG_PROV, "Failed to create reprovision reset task!");
+        s_reprov_reset_in_progress = false;
+    }
+}
 /* This salt,verifier has been generated for username = "wifiprov" and password = "abcd1234"
  * IMPORTANT NOTE: For production cases, this must be unique to every device
  * and should come from device manufacturing partition.*/
@@ -118,11 +149,6 @@ void prov_event_handler(void* arg, esp_event_base_t event_base,
                 ESP_LOGI(TAG_PROV, "Disconnected. Connecting to the AP again...");
                 xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_EVENT);
                 // led_mode = LED_ERROR;
-                if(trigger_reprovision==1) {
-                    ESP_LOGI(TAG_PROV,"RESETTING PROVISIONING");
-                    wifi_prov_mgr_reset_provisioning();
-                    esp_restart();
-                }
                 esp_wifi_connect();
                 break;
             case WIFI_EVENT_AP_STACONNECTED:

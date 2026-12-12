@@ -34,7 +34,7 @@ void ultrasonic_init(void);
 void deepsleep(uint32_t sleep_time_sec);
 
 float read_filtered_ultrasonic_distance(void);
-uint8_t read_battery_percentage(void);
+uint8_t read_battery_percentage(float *out_voltage_v);
 uint8_t read_solar_voltage(void);
 void power_lora_only_on(void);
 void power_peripherals_on(void);

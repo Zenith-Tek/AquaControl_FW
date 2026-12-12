@@ -1,0 +1,15 @@
+# ESP-IDF Partition Table
+# Same app layout as the stock two_ota table (factory + ota_0 + ota_1), plus
+# a coredump partition (previously disabled entirely -- CONFIG_ESP_COREDUMP_
+# ENABLE_TO_NONE) and a small log-retention ring buffer, both auto-placed
+# right after ota_1. Comfortably fits: 3x1M app slots + 128K here is ~3.15MB
+# of this board's 4MB flash.
+# Name,     Type, SubType,  Offset, Size, Flags
+nvs,        data, nvs,      ,       0x4000,
+otadata,    data, ota,      ,       0x2000,
+phy_init,   data, phy,      ,       0x1000,
+factory,    app,  factory,  ,       1M,
+ota_0,      app,  ota_0,    ,       1M,
+ota_1,      app,  ota_1,    ,       1M,
+coredump,   data, coredump, ,       64K,
+logs,       data, 0x40,     ,       64K,

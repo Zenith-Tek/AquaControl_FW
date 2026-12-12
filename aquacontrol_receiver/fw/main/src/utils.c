@@ -11,11 +11,13 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_sntp.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 binding_table_t g_binding_table;
 
-int64_t last_manual_override_time_us = 0;  // Time in microseconds
 int64_t last_lora_recv_time_ms = 0;
+int64_t last_local_relay_cmd_time_us = 0;
 char *TAG = "RECEIVER";
 int water_level_percent_int;
 int rx_battery_percent = 100;
@@ -28,6 +30,11 @@ uint32_t tick = 0;             // define here
 
 float water_level_percentage;
 
+SemaphoreHandle_t g_net_crypto_mutex = NULL;
+void net_crypto_mutex_init(void) {
+    g_net_crypto_mutex = xSemaphoreCreateMutex();
+}
+
 void initialize_sntp(void)
 {
     ESP_LOGI(TAG, "Initializing SNTP...");
@@ -38,18 +45,46 @@ void initialize_sntp(void)
     esp_sntp_init();
 }
 
-void process_lora_data(float empty_space, uint8_t battery_percent, uint8_t solar_voltage_x10)
+// send_data_to_supabase() is a blocking HTTPS POST (TLS handshake + request +
+// response, up to its 10s timeout) -- process_lora_data() runs inline on
+// task_rx() right after the telemetry ACK goes out, so calling it directly
+// here leaves task_rx() unable to call lora_receive()/lora_received() for as
+// long as the POST takes. That's exactly the window the sender hammers chunk
+// 0 of a just-requested log dump burst in, so an inline call here can eat the
+// whole retry budget and silently drop the burst. Same off-task reasoning as
+// clear_sender_log_request_task/log_relay_upload_task elsewhere.
+static void send_data_to_supabase_task(void *param) {
+    (void)param;
+    if (g_net_crypto_mutex) xSemaphoreTake(g_net_crypto_mutex, portMAX_DELAY);
+    send_data_to_supabase();
+    if (g_net_crypto_mutex) xSemaphoreGive(g_net_crypto_mutex);
+    vTaskDelete(NULL);
+}
+
+static void send_data_to_supabase_async(void) {
+    // Pinned to core 0: now that mbedTLS AES/SHA run in software (pure CPU
+    // work, not a hardware-lock wait), an unpinned copy of this task could
+    // land on core 1 and occupy the CPU there for seconds during its TLS
+    // handshake, stalling task_rx exactly as the old hardware-lock contention
+    // did. Keep it off task_rx's core entirely.
+    if (xTaskCreatePinnedToCore(send_data_to_supabase_task, "sensor_upload", 8192, NULL, 3, NULL, 0) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to spawn sensor upload task, uploading inline (will delay next LoRa RX).");
+        send_data_to_supabase();
+    }
+}
+
+void process_lora_data(float empty_space, uint8_t battery_percent, uint8_t solar_voltage_x10, bool sender_water_emergency)
 {
     if (battery_percent < 10) {
         snprintf(rx_alert_message, sizeof(rx_alert_message), "Sender battery critically low (%d%%)! Main process shutdown.", battery_percent);
         rx_battery_percent = battery_percent;
         rx_solar_voltage = (float)solar_voltage_x10 / 10.0f;
-        
+
         ESP_LOGE(TAG, "EMERGENCY: Sender battery is %d%%! Turning relay OFF and uploading telemetry.", battery_percent);
         relay_off();
-        
+
         if (supabase_is_online()) {
-            send_data_to_supabase();
+            send_data_to_supabase_async();
         }
         return;
     }
@@ -112,39 +147,49 @@ void process_lora_data(float empty_space, uint8_t battery_percent, uint8_t solar
         nvs_close(my_handle);
     }
 
+    // The sender only raises this while it's also failing to hear ACKs back
+    // (see WATER_LEVEL_EMERGENCY_PCT in the sender's main.c) -- i.e. the
+    // link is degraded right when it matters most. Takes priority over the
+    // routine solar-status message above.
+    if (sender_water_emergency) {
+        snprintf(rx_alert_message, sizeof(rx_alert_message),
+                 "EMERGENCY: Sender reports critical water level while LoRa link is degraded!");
+        ESP_LOGE(TAG, "EMERGENCY: Sender water level critical (%.1f%%) while retrying for ACK.",
+                 water_level_percentage);
+    }
+
     if (water_level_percent_int >= 0) {
         if (supabase_is_online()) {
-            send_data_to_supabase();
+            send_data_to_supabase_async();
         }
-        
+
+        // Only actually drive the relay (and fire off a Supabase write) when
+        // the decision changes the current state. Calling relay_on()/relay_off()
+        // again every single packet re-triggers a PATCH + Realtime round trip
+        // each time even though nothing changed, which just adds more stale
+        // echoes to the pipeline for RELAY_ECHO_IGNORE_WINDOW_US to filter.
+        extern int motor_state;
         if (water_level_percent_int >= 100) {
-            ESP_LOGW(TAG, "Tank is 100%% full! Forcing Relay OFF for safety.");
-            relay_off();
+            if (motor_state != 0) {
+                ESP_LOGW(TAG, "Tank is 100%% full! Forcing Relay OFF for safety.");
+                relay_off();
+            }
         }
         else {
-            int64_t current_time_us = esp_timer_get_time();
-            // 1-hour override window (3600 seconds)
-            bool manual_override_active = ((current_time_us - last_manual_override_time_us) < 3600000000LL) && (last_manual_override_time_us != 0);
-
-            if (manual_override_active) {
-                ESP_LOGI(TAG, "Manual Override is active. Bypassing automatic controls.");
+            if(auto_control)
+            {
+                if(water_level_percent_int>=auto_off_level && auto_off)
+                {
+                    if (motor_state != 0) relay_off();
+                }
+                else if (water_level_percent_int <= auto_on_level && auto_on)
+                {
+                    if (motor_state != 1) relay_on();
+                }
             }
-            else {
-                if(auto_control)
-                {
-                    if(water_level_percent_int>=auto_off_level && auto_off)
-                    {
-                        relay_off();
-                    }
-                    else if (water_level_percent_int <= auto_on_level && auto_on)
-                    {       
-                        relay_on();
-                    }
-                }
-                else
-                {
-                    ESP_LOGW(TAG, "AUTO CONTROL IS OFF");
-                }
+            else
+            {
+                ESP_LOGW(TAG, "AUTO CONTROL IS OFF");
             }
         }
     }
@@ -157,18 +202,65 @@ void control_relay(int motor_control)
     trigger_heartbeat_now();
 }
 
+// update_control_state_from_esp32() is a blocking HTTPS PATCH, same as
+// send_data_to_supabase() above. relay_on()/relay_off() run inline on task_rx()
+// (called from process_lora_data() right after the telemetry ACK goes out),
+// so calling it directly here is exactly the blocking call that was eating
+// the sender's log-dump burst: the sender starts hammering chunk 0 the
+// instant it decrypts the ACK, and while task_rx() is stuck in this PATCH it
+// isn't calling lora_receive()/lora_received() at all.
+typedef struct { int state; } control_state_update_arg_t;
+
+static void update_control_state_from_esp32_task(void *param) {
+    control_state_update_arg_t *arg = (control_state_update_arg_t *)param;
+    int state = arg->state;
+    free(arg);
+    if (g_net_crypto_mutex) xSemaphoreTake(g_net_crypto_mutex, portMAX_DELAY);
+    update_control_state_from_esp32(state);
+    if (g_net_crypto_mutex) xSemaphoreGive(g_net_crypto_mutex);
+    vTaskDelete(NULL);
+}
+
+static void update_control_state_from_esp32_async(int state) {
+    control_state_update_arg_t *arg = malloc(sizeof(*arg));
+    if (!arg) {
+        update_control_state_from_esp32(state);
+        return;
+    }
+    arg->state = state;
+    if (xTaskCreatePinnedToCore(update_control_state_from_esp32_task, "relay_state_up", 8192, arg, 3, NULL, 0) != pdPASS) {
+        free(arg);
+        ESP_LOGE(TAG, "Failed to spawn relay state upload task, uploading inline (will delay next LoRa RX).");
+        update_control_state_from_esp32(state);
+    }
+}
+
 void relay_on()
-{ 
+{
     gpio_set_level(RELAY_GPIO, 1);
     ESP_LOGI(TAG, "relay on");
-    update_control_state_from_esp32(1);
+    // Update the local mirror before the Supabase write completes a round trip
+    // through Realtime, and stamp the time of this command (see
+    // RELAY_ECHO_IGNORE_WINDOW_US in utils.h) so a slow/delayed echo of this
+    // exact write can't be mistaken for a fresh external one later.
+    extern int motor_state;
+    extern int prev_motor_state;
+    motor_state = 1;
+    prev_motor_state = 1;
+    last_local_relay_cmd_time_us = esp_timer_get_time();
+    update_control_state_from_esp32_async(1);
 }
 
 void relay_off()
 {
     gpio_set_level(RELAY_GPIO, 0);
     ESP_LOGI(TAG, "relay off");
-    update_control_state_from_esp32(0);
+    extern int motor_state;
+    extern int prev_motor_state;
+    motor_state = 0;
+    prev_motor_state = 0;
+    last_local_relay_cmd_time_us = esp_timer_get_time();
+    update_control_state_from_esp32_async(0);
 }
 
 void load_bindings_from_nvs()

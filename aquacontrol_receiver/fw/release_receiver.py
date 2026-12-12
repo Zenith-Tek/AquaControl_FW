@@ -43,7 +43,7 @@ def create_release():
     # 3. Automatically rebuild project so build/lora.bin has updated version embedded
     print("Building fresh firmware binary with idf.py build...")
     import subprocess
-    ret = subprocess.run(["idf.py", "build"])
+    ret = subprocess.run(["idf.py", "build"], shell=True)
     if ret.returncode != 0:
         print("Error: 'idf.py build' failed! Please fix build errors before releasing.")
         return

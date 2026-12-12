@@ -5,11 +5,69 @@
 #include "esp_log.h"
 #include "utils.h"
 #include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
 #include "main.h"
 
 float ultrasonic_data = 0.0f;
 struct timeval sleep_enter_time;
 static const char *TAG = "Utils";
+
+// Tries curve-fitting calibration first (more accurate), falls back to
+// line-fitting if the chip doesn't support it. Returns true on success and
+// sets *out_handle; false if neither scheme is available (caller should
+// fall back to the uncalibrated linear estimate in that case).
+static bool adc_calibration_init(adc_unit_t unit, adc_channel_t channel, adc_atten_t atten,
+                                  adc_cali_handle_t *out_handle, bool *out_is_curve_fitting)
+{
+    adc_cali_handle_t handle = NULL;
+    esp_err_t ret = ESP_FAIL;
+
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+    adc_cali_curve_fitting_config_t curve_cfg = {
+        .unit_id = unit,
+        .chan = channel,
+        .atten = atten,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    ret = adc_cali_create_scheme_curve_fitting(&curve_cfg, &handle);
+    if (ret == ESP_OK) {
+        *out_handle = handle;
+        *out_is_curve_fitting = true;
+        return true;
+    }
+#endif
+
+#if ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+    adc_cali_line_fitting_config_t line_cfg = {
+        .unit_id = unit,
+        .atten = atten,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    ret = adc_cali_create_scheme_line_fitting(&line_cfg, &handle);
+    if (ret == ESP_OK) {
+        *out_handle = handle;
+        *out_is_curve_fitting = false;
+        return true;
+    }
+#endif
+
+    ESP_LOGW(TAG, "ADC calibration unavailable (%s), falling back to uncalibrated estimate", esp_err_to_name(ret));
+    return false;
+}
+
+static void adc_calibration_deinit(adc_cali_handle_t handle, bool is_curve_fitting)
+{
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+    if (is_curve_fitting) {
+        adc_cali_delete_scheme_curve_fitting(handle);
+        return;
+    }
+#endif
+#if ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+    adc_cali_delete_scheme_line_fitting(handle);
+#endif
+}
 
 void power_peripherals_on(void)
 {
@@ -62,13 +120,13 @@ void power_peripherals_off(void)
     // Enable pad hold so they stay HIGH during deep sleep
     gpio_hold_en(LORA_PWR_GPIO);
     gpio_hold_en(JSN_PWR_GPIO);
-    
+
     // Enable global deep sleep hold
     gpio_deep_sleep_hold_en();
     ESP_LOGI(TAG, "Peripherals powered OFF and pad hold enabled");
 }
 
-uint8_t read_battery_percentage(void)
+uint8_t read_battery_percentage(float *out_voltage_v)
 {
     adc_oneshot_unit_handle_t adc1_handle;
     adc_oneshot_unit_init_cfg_t init_config = {
@@ -92,6 +150,10 @@ uint8_t read_battery_percentage(void)
         return 100;
     }
 
+    adc_cali_handle_t cali_handle = NULL;
+    bool is_curve_fitting = false;
+    bool have_cali = adc_calibration_init(ADC_UNIT_1, ADC_CHANNEL_1, ADC_ATTEN_DB_12, &cali_handle, &is_curve_fitting);
+
     int raw_val = 0;
     int samples = 8;
     for (int i = 0; i < samples; i++) {
@@ -103,19 +165,59 @@ uint8_t read_battery_percentage(void)
     raw_val /= samples;
     adc_oneshot_del_unit(adc1_handle);
 
-    // Convert raw reading to battery voltage
-    // ESP32-C3 ADC range is 0 to 4095. Max voltage with 12dB attenuation is ~3.1V.
+    // Convert raw reading to the pin voltage. Prefer the chip's actual
+    // eFuse-calibrated ADC curve over a fixed linear estimate -- the ESP32
+    // ADC is non-linear and its true full-scale/Vref vary per chip, so a
+    // hardcoded "/4095*3.1" assumption can be off by double-digit percent,
+    // especially away from mid-range.
+    float pin_voltage_v;
+    if (have_cali) {
+        int voltage_mv = 0;
+        adc_cali_raw_to_voltage(cali_handle, raw_val, &voltage_mv);
+        adc_calibration_deinit(cali_handle, is_curve_fitting);
+        pin_voltage_v = voltage_mv / 1000.0f;
+    } else {
+        pin_voltage_v = ((float)raw_val / 4095.0f) * 3.1f;
+    }
+
     // Battery divider is 100k/100k, so battery voltage = pin voltage * 2.
-    float battery_voltage = ((float)raw_val / 4095.0f) * 3.1f * 2.0f;
+    float battery_voltage = pin_voltage_v * 2.0f;
 
-    // Li-Po battery voltage ranges from 3.3V (0%) to 4.2V (100%)
-    float min_volt = 3.3f;
-    float max_volt = 4.2f;
-    if (battery_voltage > max_volt) battery_voltage = max_volt;
-    if (battery_voltage < min_volt) battery_voltage = min_volt;
+    // Report the actual (unclamped) measured voltage to the caller, so sag
+    // under load is still visible even when it falls below the 0%-point.
+    if (out_voltage_v) *out_voltage_v = battery_voltage;
 
-    uint8_t pct = (uint8_t)(((battery_voltage - min_volt) / (max_volt - min_volt)) * 100.0f);
-    if (pct > 100) pct = 100;
+    // Li-ion rest-voltage discharge curve is a plateau, not a straight line:
+    // it sits near 3.8-4.2V for most of the cell's usable capacity, then
+    // drops off sharply below ~3.6V. A linear 3.3V-4.2V map (the old
+    // approach) understates charge badly in that plateau -- e.g. 4.01V came
+    // out as 78% instead of the ~85-90% real capacity it actually represents.
+    // Interpolate over a standard rest-voltage curve instead.
+    static const struct { float v; uint8_t pct; } curve[] = {
+        {4.20f, 100}, {4.15f, 95}, {4.11f, 90}, {4.08f, 85}, {4.02f, 80},
+        {3.98f, 75}, {3.95f, 70}, {3.91f, 65}, {3.87f, 60}, {3.85f, 55},
+        {3.84f, 50}, {3.82f, 45}, {3.80f, 40}, {3.77f, 35}, {3.75f, 30},
+        {3.73f, 25}, {3.71f, 20}, {3.69f, 15}, {3.61f, 10}, {3.27f, 5},
+        {3.00f, 0},
+    };
+    const int curve_len = sizeof(curve) / sizeof(curve[0]);
+
+    uint8_t pct;
+    if (battery_voltage >= curve[0].v) {
+        pct = curve[0].pct;
+    } else if (battery_voltage <= curve[curve_len - 1].v) {
+        pct = curve[curve_len - 1].pct;
+    } else {
+        pct = curve[curve_len - 1].pct;
+        for (int i = 0; i < curve_len - 1; i++) {
+            if (battery_voltage <= curve[i].v && battery_voltage >= curve[i + 1].v) {
+                float span = curve[i].v - curve[i + 1].v;
+                float frac = (battery_voltage - curve[i + 1].v) / span;
+                pct = (uint8_t)(curve[i + 1].pct + frac * (curve[i].pct - curve[i + 1].pct));
+                break;
+            }
+        }
+    }
     ESP_LOGI(TAG, "Battery Raw ADC: %d, Voltage: %.2fV, Percentage: %d%%", raw_val, battery_voltage, pct);
     return pct;
 }
@@ -144,6 +246,10 @@ uint8_t read_solar_voltage(void)
         return 0;
     }
 
+    adc_cali_handle_t cali_handle = NULL;
+    bool is_curve_fitting = false;
+    bool have_cali = adc_calibration_init(ADC_UNIT_1, ADC_CHANNEL_0, ADC_ATTEN_DB_12, &cali_handle, &is_curve_fitting);
+
     int raw_val = 0;
     int samples = 8;
     for (int i = 0; i < samples; i++) {
@@ -155,10 +261,20 @@ uint8_t read_solar_voltage(void)
     raw_val /= samples;
     adc_oneshot_del_unit(adc1_handle);
 
-    // Convert raw reading to solar voltage
-    // Max voltage with 12dB attenuation is ~3.1V.
+    // Convert raw reading to the pin voltage using the chip's actual
+    // calibrated ADC curve (see read_battery_percentage for why).
+    float pin_voltage_v;
+    if (have_cali) {
+        int voltage_mv = 0;
+        adc_cali_raw_to_voltage(cali_handle, raw_val, &voltage_mv);
+        adc_calibration_deinit(cali_handle, is_curve_fitting);
+        pin_voltage_v = voltage_mv / 1000.0f;
+    } else {
+        pin_voltage_v = ((float)raw_val / 4095.0f) * 3.1f;
+    }
+
     // Solar divider is 100k/100k, so Solar voltage = pin voltage * 2.
-    float solar_voltage = ((float)raw_val / 4095.0f) * 3.1f * 2.0f;
+    float solar_voltage = pin_voltage_v * 2.0f;
 
     // A tenth of a volt resolution (e.g. 5.2V -> 52)
     uint8_t volt_x10 = (uint8_t)(solar_voltage * 10.0f);
@@ -168,11 +284,14 @@ uint8_t read_solar_voltage(void)
 
 static float get_single_reading(void)
 {
-    // Send a 10us HIGH pulse to TRIG
+    // Send a 20us HIGH pulse to TRIG. The datasheet minimum is 10us, but
+    // running on battery means a weaker/sagging supply rail under load --
+    // the extra margin makes the pulse reliably detected by the sensor's
+    // comparator even when the rail isn't as clean as bench/direct power.
     gpio_set_level(TRIG_GPIO, 0);
     esp_rom_delay_us(2);
     gpio_set_level(TRIG_GPIO, 1);
-    esp_rom_delay_us(10);
+    esp_rom_delay_us(20);
     gpio_set_level(TRIG_GPIO, 0);
 
     // Wait for ECHO to go HIGH (timeout 30ms)
@@ -300,8 +419,18 @@ void deepsleep(uint32_t sleep_time_sec)
     ESP_LOGI(TAG, "Enabling timer wakeup, %lus\n", (unsigned long)sleep_time_sec);
     esp_sleep_enable_timer_wakeup((uint64_t)sleep_time_sec * 1000000ULL);
 
-    esp_set_deep_sleep_wake_stub(&wake_stub_example);
-
+    // NOTE: deliberately NOT registering a deep-sleep wake stub here.
+    // wake_stub_example() (rtcwake.c) was leftover ESP-IDF example/demo code
+    // -- unused by any real AquaControl logic -- and it isn't actually safe
+    // to run as a wake stub: wake stub code and the data it touches must
+    // live in RTC Fast Memory (via RTC_IRAM_ATTR, or a rtc_wake_stub*.c
+    // filename per ESP-IDF's linker convention), but rtcwake.c uses neither.
+    // Registering it caused the RTC watchdog to fire and force-reset the
+    // chip on every single wake (self-healing into a normal boot right
+    // after, which is why it was invisible functionally) -- every
+    // "reported reboot/crash: Watchdog" from the sender was actually this,
+    // not a real crash. Letting the chip do a normal, stub-free deep sleep
+    // wake avoids that extra reset+reboot entirely.
     ESP_LOGI(TAG, "Entering deep sleep");
     gettimeofday(&sleep_enter_time, NULL);
 
