@@ -6,6 +6,20 @@
 #define SENDER_FW_VERSION_MAJOR 2
 #define SENDER_FW_VERSION_MINOR 2
 
+// Why calculate_sleep_duration() picked next_wake_sec -- lets the receiver
+// (and the dashboard) show not just the interval but the reason for it.
+#define WAKE_REASON_LOW_BATTERY_EMERGENCY 0  // batt < 10%, fixed 12h sleep
+#define WAKE_REASON_LINK_DOWN_EMERGENCY    1  // missed ACKs + tank critically high
+#define WAKE_REASON_LINK_DOWN              2  // missed ACKs, tank normal
+#define WAKE_REASON_SENSOR_FAIL            3  // ultrasonic read failed
+#define WAKE_REASON_FILLING_NEAR_FULL      4  // motor on, water > 80%
+#define WAKE_REASON_FILLING_CAUTION        5  // motor on, 70-80%
+#define WAKE_REASON_FILLING_NORMAL         6  // motor on, <= 70%
+#define WAKE_REASON_SAFETY_CEILING         7  // motor off, water >= 80%
+#define WAKE_REASON_IDLE_AUTO_ON           8  // motor off, water < 80%, auto control on
+#define WAKE_REASON_IDLE_AUTO_OFF          9  // motor off, water < 80%, auto control off
+#define WAKE_REASON_UNKNOWN              0xFF // sender firmware too old to report one
+
 // Plaintext data that gets encrypted
 typedef struct __attribute__((packed)) {
     float distance_cm;
@@ -16,6 +30,7 @@ typedef struct __attribute__((packed)) {
     uint8_t fw_version_minor;
     uint16_t battery_voltage_mv; // Raw battery voltage in millivolts
     uint16_t next_wake_sec;      // Predicted seconds until next transmission
+    uint8_t wake_reason;         // WAKE_REASON_* -- why next_wake_sec is what it is
     // Only meaningful when flags' reboot-reason bits (see zt_lora.c) are
     // nonzero -- i.e. this wake follows a crash. Zero/empty otherwise.
     uint32_t crash_fault_pc;    // Core dump's exception PC, 0 = unavailable
@@ -36,6 +51,38 @@ typedef struct __attribute__((packed)) {
     // --- Ciphertext (6 bytes) ---
     uint8_t ciphertext[sizeof(secure_payload_t)];
 } secure_lora_packet_t;
+
+// Legacy (pre-wake_reason) sensor payload/packet layout -- identical to
+// secure_payload_t/secure_lora_packet_t above minus the single wake_reason
+// byte. Sender firmware v2.3 and earlier (anything built before this field
+// existed) still sends exactly this shape. Keeping both sizes recognized
+// here means the receiver and sender no longer have to be flashed in
+// lockstep for this field: an old sender just gets WAKE_REASON_UNKNOWN
+// until it's eventually reflashed, instead of every one of its packets
+// silently failing the length check (see task_rx() in zt_lora.c).
+typedef struct __attribute__((packed)) {
+    float distance_cm;
+    uint8_t battery_percent;
+    uint8_t solar_voltage_x10;
+    uint8_t flags;
+    uint8_t fw_version_major;
+    uint8_t fw_version_minor;
+    uint16_t battery_voltage_mv;
+    uint16_t next_wake_sec;
+    uint32_t crash_fault_pc;
+    char crash_task[8];
+} secure_payload_legacy_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t src_mac[6];
+    uint8_t dest_mac[6];
+    uint32_t seq_num;
+
+    uint8_t iv[12];
+    uint8_t tag[16];
+
+    uint8_t ciphertext[sizeof(secure_payload_legacy_t)];
+} secure_lora_packet_legacy_t;
 
 // ACK payload sent from Receiver to Sender (4 bytes)
 typedef struct __attribute__((packed)) {

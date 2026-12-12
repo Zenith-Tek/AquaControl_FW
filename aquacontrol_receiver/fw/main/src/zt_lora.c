@@ -9,6 +9,22 @@
 #include "esp_random.h"
 #include <string.h>
 
+static const char *wake_reason_to_str(uint8_t reason) {
+    switch (reason) {
+        case WAKE_REASON_LOW_BATTERY_EMERGENCY: return "low battery emergency (fixed 12h)";
+        case WAKE_REASON_LINK_DOWN_EMERGENCY:    return "link down + tank critically high";
+        case WAKE_REASON_LINK_DOWN:              return "link down, retrying";
+        case WAKE_REASON_SENSOR_FAIL:            return "ultrasonic sensor read failed";
+        case WAKE_REASON_FILLING_NEAR_FULL:      return "filling, water > 80%";
+        case WAKE_REASON_FILLING_CAUTION:        return "filling, water 70-80%";
+        case WAKE_REASON_FILLING_NORMAL:         return "filling, water <= 70%";
+        case WAKE_REASON_SAFETY_CEILING:         return "idle, water >= 80% (safety ceiling)";
+        case WAKE_REASON_IDLE_AUTO_ON:           return "idle, auto control on";
+        case WAKE_REASON_IDLE_AUTO_OFF:          return "idle, auto control off";
+        default:                                 return "unknown (sender firmware too old to report)";
+    }
+}
+
 #define FW_PUSH_CHUNK_RETRIES 5
 #define FW_PUSH_ACK_WAIT_MS 800
 // Chunk 0 is the only one that makes the sender call esp_ota_begin(), which
@@ -72,6 +88,8 @@ typedef struct {
     uint8_t battery_percent;
     float battery_voltage_v;
     float solar_voltage_v;
+    uint16_t next_wake_sec;
+    const char *wake_reason; // points at a static string literal, never freed
 } sender_status_update_arg_t;
 
 static void log_relay_upload_run(log_relay_upload_arg_t *arg) {
@@ -543,9 +561,19 @@ void task_rx(void *pvParameters)
                                : sizeof(secure_lora_packet_t)];
             int rxLen = lora_receive_packet(rx_raw, sizeof(rx_raw));
 
-            if (rxLen == sizeof(secure_lora_packet_t)) {
+            if (rxLen == sizeof(secure_lora_packet_t) || rxLen == sizeof(secure_lora_packet_legacy_t)) {
+                // Both wire formats share an identical 44-byte header
+                // (src_mac/dest_mac/seq_num/iv/tag) -- only the ciphertext
+                // length differs (legacy senders, FW v2.3 and earlier,
+                // don't have wake_reason yet). Always work with the larger
+                // (current) packet struct; for a legacy-sized packet only
+                // its shorter ciphertext portion is copied in and decrypted,
+                // leaving the rest unused.
+                bool is_legacy_sender = (rxLen == sizeof(secure_lora_packet_legacy_t));
                 secure_lora_packet_t packet;
-                memcpy(&packet, rx_raw, sizeof(packet));
+                memcpy(&packet, rx_raw, 16 + 12 + 16); // header + iv + tag
+                memcpy(packet.ciphertext, rx_raw + 44,
+                       is_legacy_sender ? sizeof(secure_payload_legacy_t) : sizeof(secure_payload_t));
                 // Find matching sender in the binding table
                 sender_binding_t *entry = NULL;
                 for (int i = 0; i < g_binding_table.count; i++) {
@@ -575,11 +603,36 @@ void task_rx(void *pvParameters)
                         mbedtls_gcm_setkey(&gcm_ctx, MBEDTLS_CIPHER_ID_AES, aes_key, 256);
 
                         // Plaintext header is first 16 bytes: src_mac (6) + dest_mac (6) + seq_num (4)
-                        int ret = mbedtls_gcm_auth_decrypt(&gcm_ctx, sizeof(secure_payload_t),
+                        int ret;
+                        if (is_legacy_sender) {
+                            secure_payload_legacy_t legacy_payload;
+                            ret = mbedtls_gcm_auth_decrypt(&gcm_ctx, sizeof(secure_payload_legacy_t),
+                                                           packet.iv, 12,
+                                                           (const unsigned char *)&packet, 16,
+                                                           packet.tag, 16,
+                                                           packet.ciphertext, (unsigned char *)&legacy_payload);
+                            if (ret == 0) {
+                                // Promote to the current layout -- an old sender simply
+                                // has no opinion on wake_reason yet.
+                                payload.distance_cm = legacy_payload.distance_cm;
+                                payload.battery_percent = legacy_payload.battery_percent;
+                                payload.solar_voltage_x10 = legacy_payload.solar_voltage_x10;
+                                payload.flags = legacy_payload.flags;
+                                payload.fw_version_major = legacy_payload.fw_version_major;
+                                payload.fw_version_minor = legacy_payload.fw_version_minor;
+                                payload.battery_voltage_mv = legacy_payload.battery_voltage_mv;
+                                payload.next_wake_sec = legacy_payload.next_wake_sec;
+                                payload.wake_reason = WAKE_REASON_UNKNOWN;
+                                payload.crash_fault_pc = legacy_payload.crash_fault_pc;
+                                memcpy(payload.crash_task, legacy_payload.crash_task, sizeof(payload.crash_task));
+                            }
+                        } else {
+                            ret = mbedtls_gcm_auth_decrypt(&gcm_ctx, sizeof(secure_payload_t),
                                                            packet.iv, 12,
                                                            (const unsigned char *)&packet, 16,
                                                            packet.tag, 16,
                                                            packet.ciphertext, (unsigned char *)&payload);
+                        }
                         mbedtls_gcm_free(&gcm_ctx);
 
                         if (ret == 0) {
@@ -593,7 +646,7 @@ void task_rx(void *pvParameters)
                                          (unsigned long)packet.seq_num);
                             }
 
-                            ESP_LOGI(pcTaskGetName(NULL), "Decrypted packet from authorized MAC %02X:%02X:%02X:%02X:%02X:%02X, Seq: %lu, Distance: %.2f cm, Battery: %u%% (%.2fV), Solar: %.1fV, SenderDebug: (Full:%d, Log:%d), SenderFW: v%u.%u, NextWake: %us",
+                            ESP_LOGI(pcTaskGetName(NULL), "Decrypted packet from authorized MAC %02X:%02X:%02X:%02X:%02X:%02X, Seq: %lu, Distance: %.2f cm, Battery: %u%% (%.2fV), Solar: %.1fV, SenderDebug: (Full:%d, Log:%d), SenderFW: v%u.%u, NextWake: %us (%s)",
                                      packet.src_mac[0], packet.src_mac[1], packet.src_mac[2],
                                      packet.src_mac[3], packet.src_mac[4], packet.src_mac[5],
                                      (unsigned long)packet.seq_num, payload.distance_cm, payload.battery_percent,
@@ -601,7 +654,7 @@ void task_rx(void *pvParameters)
                                      (float)payload.solar_voltage_x10 / 10.0f,
                                      sender_full_debug, sender_log_debug,
                                      payload.fw_version_major, payload.fw_version_minor,
-                                     payload.next_wake_sec);
+                                     payload.next_wake_sec, wake_reason_to_str(payload.wake_reason));
 
                             char sender_ver_str[16];
                             snprintf(sender_ver_str, sizeof(sender_ver_str), "v%u.%u", payload.fw_version_major, payload.fw_version_minor);
@@ -627,11 +680,14 @@ void task_rx(void *pvParameters)
                                 status_arg->battery_percent = payload.battery_percent;
                                 status_arg->battery_voltage_v = (float)payload.battery_voltage_mv / 1000.0f;
                                 status_arg->solar_voltage_v = (float)payload.solar_voltage_x10 / 10.0f;
+                                status_arg->next_wake_sec = payload.next_wake_sec;
+                                status_arg->wake_reason = wake_reason_to_str(payload.wake_reason);
                             }
                             if (status_arg == NULL ||
                                 xTaskCreatePinnedToCore(update_sender_status_task, "upd_snd_stat", 8192, status_arg, 3, NULL, 0) != pdPASS) {
                                 if (status_arg) {
-                                    update_sender_status_in_supabase(status_arg->battery_percent, status_arg->battery_voltage_v, status_arg->solar_voltage_v);
+                                    update_sender_status_in_supabase(status_arg->battery_percent, status_arg->battery_voltage_v, status_arg->solar_voltage_v,
+                                                                      status_arg->next_wake_sec, status_arg->wake_reason);
                                     free(status_arg);
                                 }
                             }
@@ -926,7 +982,8 @@ void update_sender_fw_version_task(void *param) {
 void update_sender_status_task(void *param) {
     sender_status_update_arg_t *arg = (sender_status_update_arg_t *)param;
     if (g_net_crypto_mutex) xSemaphoreTake(g_net_crypto_mutex, portMAX_DELAY);
-    update_sender_status_in_supabase(arg->battery_percent, arg->battery_voltage_v, arg->solar_voltage_v);
+    update_sender_status_in_supabase(arg->battery_percent, arg->battery_voltage_v, arg->solar_voltage_v,
+                                      arg->next_wake_sec, arg->wake_reason);
     if (g_net_crypto_mutex) xSemaphoreGive(g_net_crypto_mutex);
     free(arg);
     vTaskDelete(NULL);

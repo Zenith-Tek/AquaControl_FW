@@ -61,7 +61,7 @@ void print_system_memory_status();
 void initialise_lora();
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.0.32"
+#define APP_VERSION "2.0.33"
 #endif
 #define FIRMWARE_VERSION APP_VERSION
 #define ENABLE_OTA 1

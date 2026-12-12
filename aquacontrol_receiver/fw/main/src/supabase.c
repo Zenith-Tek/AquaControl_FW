@@ -1159,7 +1159,8 @@ void update_sender_fw_version_in_supabase(const char *fw_version) {
   free(json_string);
 }
 
-void update_sender_status_in_supabase(uint8_t battery_percent, float battery_voltage_v, float solar_voltage_v) {
+void update_sender_status_in_supabase(uint8_t battery_percent, float battery_voltage_v, float solar_voltage_v,
+                                       uint16_t next_wake_sec, const char *wake_reason) {
   if (!supabase_is_online()) return;
 
   cJSON *root = cJSON_CreateObject();
@@ -1167,6 +1168,8 @@ void update_sender_status_in_supabase(uint8_t battery_percent, float battery_vol
   cJSON_AddNumberToObject(root, "sender_battery_voltage", battery_voltage_v);
   cJSON_AddNumberToObject(root, "sender_solar_voltage", solar_voltage_v);
   cJSON_AddNumberToObject(root, "sender_last_seen", (int64_t)time(NULL));
+  cJSON_AddNumberToObject(root, "sender_next_wake_sec", next_wake_sec);
+  cJSON_AddStringToObject(root, "sender_wake_reason", wake_reason ? wake_reason : "unknown");
   char *json_string = cJSON_PrintUnformatted(root);
 
   char url[256];
@@ -1200,8 +1203,8 @@ void update_sender_status_in_supabase(uint8_t battery_percent, float battery_vol
   if (err == ESP_OK) {
     int status_code = esp_http_client_get_status_code(client);
     if (status_code == 200 || status_code == 204) {
-      ESP_LOGI(TAG_DB, "[Control Task] Updated sender status (battery %u%%, %.2fV, solar %.1fV) in device_control",
-               battery_percent, battery_voltage_v, solar_voltage_v);
+      ESP_LOGI(TAG_DB, "[Control Task] Updated sender status (battery %u%%, %.2fV, solar %.1fV, next wake %us: %s) in device_control",
+               battery_percent, battery_voltage_v, solar_voltage_v, next_wake_sec, wake_reason ? wake_reason : "unknown");
     }
   }
 

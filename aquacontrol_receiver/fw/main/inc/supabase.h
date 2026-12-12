@@ -61,7 +61,8 @@ void update_sender_log_request_in_supabase(bool enabled);
 void update_sender_ota_request_in_supabase(bool enabled);
 const char *get_sender_ota_bin_url(void);
 void update_sender_fw_version_in_supabase(const char *fw_version);
-void update_sender_status_in_supabase(uint8_t battery_percent, float battery_voltage_v, float solar_voltage_v);
+void update_sender_status_in_supabase(uint8_t battery_percent, float battery_voltage_v, float solar_voltage_v,
+                                       uint16_t next_wake_sec, const char *wake_reason);
 void report_sender_ota_status_to_supabase(const char *mac_str, uint8_t major, uint8_t minor);
 void report_sender_ota_failure_to_supabase(const char *mac_str, uint8_t from_major, uint8_t from_minor,
                                             const char *reason, int attempts);
