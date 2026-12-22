@@ -63,6 +63,7 @@ void app_main() {
   ota_selftest_set_peripherals_ok(true);
 
   load_bindings_from_nvs();
+  load_schedules_from_nvs();
   connect_wifi();
 
   // Network checks: run self-test network checks

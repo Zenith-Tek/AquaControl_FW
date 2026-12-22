@@ -44,6 +44,8 @@ void read_control_state_from_supabase();
 void update_control_state_from_esp32(int new_state);
 void update_auto_control_state_from_esp32(int new_state);
 void sync_sender_bindings_from_supabase();
+void sync_schedules_from_supabase(void);
+void disable_schedule_in_supabase(int64_t schedule_id);
 void sensor_data_task(void *pvParameters);
 void device_control_task(void *pvParameters);
 void get_mac_address(char *mac_str);

@@ -58,6 +58,35 @@ void load_bindings_from_nvs();
 void save_bindings_to_nvs();
 bool is_sender_authorized(const uint8_t *mac);
 
+#define MAX_SCHEDULES 16
+
+// last_fired_yday tracks whether/when this schedule last fired so
+// check_schedules() (runs every second against the local wall clock, no
+// network needed) only acts on it once per matching minute:
+// -1          = never fired
+// 0..365      = day-of-year it last fired on ('daily' schedules re-arm once
+//               the day-of-year no longer matches, i.e. the next day)
+// 9999        = a 'once' schedule that has already fired -- permanently done
+//               until the user creates a new schedule or re-enables it.
+typedef struct __attribute__((packed)) {
+    int64_t id;
+    char time[6];    // "HH:MM"
+    char action[4];  // "on" or "off"
+    char repeat[6];  // "daily" or "once"
+    int16_t last_fired_yday;
+} schedule_entry_t;
+
+typedef struct __attribute__((packed)) {
+    int32_t count;
+    schedule_entry_t entries[MAX_SCHEDULES];
+} schedule_table_t;
+
+extern schedule_table_t g_schedule_table;
+
+void load_schedules_from_nvs(void);
+void save_schedules_to_nvs(void);
+void check_schedules(void);
+
 extern int rx_battery_percent;
 extern float rx_solar_voltage;
 extern char rx_alert_message[128];

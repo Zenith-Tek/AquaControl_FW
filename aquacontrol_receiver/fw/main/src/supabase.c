@@ -712,6 +712,138 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
   }
 }
 
+// Pulls this device's enabled schedules via the get_device_schedules RPC
+// (SECURITY DEFINER -- schedules' RLS only grants SELECT to the owning
+// authenticated user, and the receiver only ever holds the anon key, same
+// reasoning as ensure_device_control_row) and caches them to NVS. The cache,
+// not this call, is what check_schedules() actually acts on every second --
+// this just needs to succeed at least once since boot for offline schedule
+// firing to work from then on.
+void sync_schedules_from_supabase(void) {
+  char mac_str[18];
+  get_mac_address(mac_str);
+
+  cJSON *body_json = cJSON_CreateObject();
+  cJSON_AddStringToObject(body_json, "p_device_mac", mac_str);
+  char *body = cJSON_PrintUnformatted(body_json);
+
+  char url[256];
+  snprintf(url, sizeof(url), "%s/rest/v1/rpc/get_device_schedules", SUPABASE_URL);
+
+  char bearer[256];
+  snprintf(bearer, sizeof(bearer), "Bearer %s", SUPABASE_ANON_KEY);
+
+  esp_http_client_config_t config = {
+      .url = url,
+      .method = HTTP_METHOD_POST,
+      .timeout_ms = 10000,
+      .buffer_size = 4096,
+      .buffer_size_tx = 4096,
+      .crt_bundle_attach = esp_crt_bundle_attach,
+  };
+  esp_http_client_handle_t client = esp_http_client_init(&config);
+  if (!client) {
+    cJSON_Delete(body_json);
+    free(body);
+    return;
+  }
+
+  esp_http_client_set_header(client, "apikey", SUPABASE_ANON_KEY);
+  esp_http_client_set_header(client, "Authorization", bearer);
+  esp_http_client_set_header(client, "Content-Type", "application/json");
+
+  int body_len = strlen(body);
+  esp_err_t err = esp_http_client_open(client, body_len);
+  if (err == ESP_OK) {
+    esp_http_client_write(client, body, body_len);
+    esp_http_client_fetch_headers(client);
+    int status_code = esp_http_client_get_status_code(client);
+
+    if (status_code == 200) {
+      char response_buffer[2048] = {0};
+      int read_len = esp_http_client_read_response(client, response_buffer, sizeof(response_buffer) - 1);
+      if (read_len > 0) {
+        cJSON *root = cJSON_Parse(response_buffer);
+        if (cJSON_IsArray(root)) {
+          int size = cJSON_GetArraySize(root);
+          if (size > MAX_SCHEDULES) size = MAX_SCHEDULES;
+
+          schedule_table_t new_table;
+          new_table.count = 0;
+
+          for (int i = 0; i < size; i++) {
+            cJSON *item = cJSON_GetArrayItem(root, i);
+            cJSON *id_json = cJSON_GetObjectItem(item, "id");
+            cJSON *time_json = cJSON_GetObjectItem(item, "time");
+            cJSON *action_json = cJSON_GetObjectItem(item, "action");
+            cJSON *repeat_json = cJSON_GetObjectItem(item, "repeat");
+
+            if (cJSON_IsNumber(id_json) && cJSON_IsString(time_json) &&
+                cJSON_IsString(action_json) && cJSON_IsString(repeat_json)) {
+              schedule_entry_t *entry = &new_table.entries[new_table.count];
+              entry->id = (int64_t)id_json->valuedouble;
+              strncpy(entry->time, time_json->valuestring, sizeof(entry->time) - 1);
+              entry->time[sizeof(entry->time) - 1] = '\0';
+              strncpy(entry->action, action_json->valuestring, sizeof(entry->action) - 1);
+              entry->action[sizeof(entry->action) - 1] = '\0';
+              strncpy(entry->repeat, repeat_json->valuestring, sizeof(entry->repeat) - 1);
+              entry->repeat[sizeof(entry->repeat) - 1] = '\0';
+
+              // Carry forward the fired-state of a schedule we already knew
+              // about: without this, a 'once' schedule that fired while we
+              // were offline (so the disable RPC below never reached
+              // Supabase) would look freshly-enabled again on the very next
+              // sync and fire a second time.
+              entry->last_fired_yday = -1;
+              for (int j = 0; j < g_schedule_table.count; j++) {
+                if (g_schedule_table.entries[j].id == entry->id) {
+                  entry->last_fired_yday = g_schedule_table.entries[j].last_fired_yday;
+                  break;
+                }
+              }
+
+              new_table.count++;
+            }
+          }
+
+          g_schedule_table = new_table;
+          save_schedules_to_nvs();
+          ESP_LOGI(TAG_DB, "[Control Task] Synced %d schedule(s) from Supabase.", (int)new_table.count);
+        }
+        if (root) cJSON_Delete(root);
+      }
+    } else {
+      ESP_LOGW(TAG_DB, "[Control Task] Failed to fetch schedules, status = %d", status_code);
+    }
+  } else {
+    ESP_LOGE(TAG_DB, "[Control Task] Failed to open HTTP connection for schedules: %s", esp_err_to_name(err));
+  }
+
+  esp_http_client_cleanup(client);
+  cJSON_Delete(body_json);
+  free(body);
+}
+
+// Best-effort: marks a fired 'once' schedule disabled server-side so the
+// app's list reflects it. Safe to skip when offline -- check_schedules()'s
+// local last_fired_yday=9999 marker is what actually stops it from firing
+// again, this is just keeping the dashboard in sync.
+void disable_schedule_in_supabase(int64_t schedule_id) {
+  if (!supabase_is_online()) return;
+
+  cJSON *root = cJSON_CreateObject();
+  cJSON_AddNumberToObject(root, "p_schedule_id", (double)schedule_id);
+  char *json_string = cJSON_PrintUnformatted(root);
+
+  esp_err_t err = supabase_post_rpc("disable_schedule", json_string);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG_DB, "[Control Task] disable_schedule RPC failed for id=%lld.", (long long)schedule_id);
+  }
+
+  cJSON_Delete(root);
+  free(json_string);
+}
+
 void device_control_task(void *pvParameters) {
   ESP_LOGI(TAG_DB,
            "[Control Task] Device Control Task started. Waiting for Wi-Fi connection...");
@@ -720,6 +852,7 @@ void device_control_task(void *pvParameters) {
   // grace period
   last_lora_recv_time_ms = esp_timer_get_time() / 1000;
   int64_t last_sync_time_ms = 0;
+  int64_t last_schedule_sync_time_ms = 0;
   int64_t last_heartbeat_time_ms = 0;
 
   // Wait until WiFi is connected before starting WebSocket
@@ -794,6 +927,21 @@ void device_control_task(void *pvParameters) {
       sync_sender_bindings_from_supabase();
       last_sync_time_ms = current_time_ms;
     }
+
+    // Periodic schedules sync: every 60 seconds. The cache this saves to NVS
+    // (not this call itself) is what check_schedules() below acts on, so
+    // scheduled on/off actions keep firing with no network at all as long as
+    // this has succeeded at least once since boot.
+    if (current_time_ms - last_schedule_sync_time_ms > 60000 || last_schedule_sync_time_ms == 0) {
+      if (supabase_is_online()) {
+        sync_schedules_from_supabase();
+      }
+      last_schedule_sync_time_ms = current_time_ms;
+    }
+
+    // Evaluate cached schedules against the local wall clock -- entirely
+    // offline, see check_schedules()'s own comment.
+    check_schedules();
 
     // Realtime WebSocket watchdog: esp_websocket_client's own reconnect logic
     // doesn't always fire -- a connection that dies mid-close-handshake can

@@ -15,6 +15,7 @@
 #include "freertos/task.h"
 
 binding_table_t g_binding_table;
+schedule_table_t g_schedule_table;
 
 int64_t last_lora_recv_time_ms = 0;
 int64_t last_local_relay_cmd_time_us = 0;
@@ -323,4 +324,103 @@ bool is_sender_authorized(const uint8_t *mac)
         }
     }
     return false;
+}
+
+void load_schedules_from_nvs(void)
+{
+    nvs_handle_t my_handle;
+    esp_err_t err = nvs_open("storage", NVS_READONLY, &my_handle);
+    if (err == ESP_OK) {
+        size_t required_size = sizeof(schedule_table_t);
+        err = nvs_get_blob(my_handle, "schedules", &g_schedule_table, &required_size);
+        nvs_close(my_handle);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Loaded %d schedule(s) from NVS.", (int)g_schedule_table.count);
+            return;
+        }
+    }
+    g_schedule_table.count = 0;
+    ESP_LOGI(TAG, "No schedules found in NVS. Starting empty.");
+}
+
+void save_schedules_to_nvs(void)
+{
+    nvs_handle_t my_handle;
+    esp_err_t err = nvs_open("storage", NVS_READWRITE, &my_handle);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(my_handle, "schedules", &g_schedule_table, sizeof(schedule_table_t));
+        if (err == ESP_OK) {
+            err = nvs_commit(my_handle);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to commit schedules NVS write: %s", esp_err_to_name(err));
+            }
+        } else {
+            ESP_LOGE(TAG, "Failed to write schedules blob to NVS: %s", esp_err_to_name(err));
+        }
+        nvs_close(my_handle);
+    }
+}
+
+// Evaluates the locally-cached schedule list against the receiver's own wall
+// clock (set once via SNTP, then free-running off the local crystal even
+// with zero internet -- see initialize_sntp()) and drives the relay
+// directly. This is the whole point of caching schedules in NVS instead of
+// only checking them against a live Supabase query: as long as the receiver
+// synced its schedule list and clock at least once since boot, scheduled
+// on/off actions keep firing with no cloud round trip at the moment they're
+// due. Called once a second from device_control_task()'s main loop, so each
+// schedule can only match its "HH:MM" window for a handful of ticks --
+// last_fired_yday is what stops it from re-firing on every one of those ticks.
+void check_schedules(void)
+{
+    time_t now_epoch;
+    struct tm timeinfo;
+    time(&now_epoch);
+    localtime_r(&now_epoch, &timeinfo);
+    if (timeinfo.tm_year <= 120) {
+        return; // Clock never synced yet (no internet since boot) -- nothing we can safely compare against.
+    }
+
+    char current_time[6];
+    snprintf(current_time, sizeof(current_time), "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
+    int yday = timeinfo.tm_yday;
+
+    extern int motor_state;
+    bool changed = false;
+
+    for (int i = 0; i < g_schedule_table.count; i++) {
+        schedule_entry_t *sch = &g_schedule_table.entries[i];
+
+        bool is_once = (strcmp(sch->repeat, "once") == 0);
+        if (is_once && sch->last_fired_yday != -1) continue;       // 'once' schedule already fired, ever
+        if (!is_once && sch->last_fired_yday == yday) continue;    // 'daily' schedule already fired today
+        if (strcmp(sch->time, current_time) != 0) continue;
+
+        bool turn_on = (strcmp(sch->action, "on") == 0);
+        ESP_LOGI(TAG, "Schedule fired locally: id=%lld time=%s action=%s repeat=%s",
+                 (long long)sch->id, sch->time, sch->action, sch->repeat);
+
+        if (turn_on) {
+            if (motor_state != 1) relay_on();
+        } else {
+            if (motor_state != 0) relay_off();
+        }
+
+        sch->last_fired_yday = is_once ? 9999 : yday;
+        changed = true;
+
+        if (is_once) {
+            // Best-effort: tell Supabase this one-time schedule is done so the
+            // app's list reflects it. If we're offline right now, the local
+            // last_fired_yday=9999 marker above (preserved across future
+            // syncs, see sync_schedules_from_supabase()) is what actually
+            // prevents it from firing again -- this call is just bookkeeping.
+            extern void disable_schedule_in_supabase(int64_t schedule_id);
+            disable_schedule_in_supabase(sch->id);
+        }
+    }
+
+    if (changed) {
+        save_schedules_to_nvs();
+    }
 }

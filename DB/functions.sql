@@ -56,6 +56,49 @@ BEGIN
 END;
 $$;
 
+-- RPC function to fetch a device's enabled schedules. SECURITY DEFINER
+-- because schedules' RLS only grants SELECT to the owning authenticated
+-- user, and the receiver only ever holds the anon key (same reasoning as
+-- ensure_device_control_row above). The receiver caches this result to NVS
+-- and evaluates it against its own local clock, so schedules keep firing
+-- with no network at all between syncs.
+CREATE OR REPLACE FUNCTION public.get_device_schedules(
+  p_device_mac text
+)
+RETURNS TABLE (
+  id bigint,
+  label text,
+  "time" text,
+  action text,
+  "repeat" text
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+BEGIN
+  RETURN QUERY
+  SELECT s.id, s.label, s.time, s.action, s.repeat
+  FROM public.schedules s
+  WHERE s.device_id = p_device_mac AND s.enabled = true
+  ORDER BY s.time ASC;
+END;
+$$;
+
+-- RPC function for the receiver to mark a one-time ('once') schedule
+-- disabled once it has fired, so the app's schedule list reflects it.
+-- SECURITY DEFINER for the same reason as get_device_schedules above.
+CREATE OR REPLACE FUNCTION public.disable_schedule(
+  p_schedule_id bigint
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+BEGIN
+  UPDATE public.schedules SET enabled = false WHERE id = p_schedule_id;
+END;
+$$;
+
 -- RPC function for reporting OTA progress/failures
 CREATE OR REPLACE FUNCTION public.report_ota_status(
   p_device_id text,
