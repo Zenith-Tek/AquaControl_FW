@@ -1189,6 +1189,65 @@ void update_sender_fw_version_in_supabase(const char *fw_version) {
   free(json_string);
 }
 
+// device_control.pair_with_sender_id was declared in the schema but never
+// written by anything -- the actual pairing lives in sender_bindings, which
+// this receiver already reads via sync_sender_bindings_from_supabase(). This
+// just denormalizes the bound sender's MAC into device_control too, once the
+// receiver has decoded its first authorized packet, so the dashboard can
+// show it without a join.
+void update_sender_pairing_in_supabase(const char *sender_mac) {
+  if (!supabase_is_online() || !sender_mac) return;
+
+  static char last_reported_mac[18] = {0};
+  if (strcmp(last_reported_mac, sender_mac) == 0) {
+    return; // Already reported this sender, skip HTTP request
+  }
+
+  cJSON *root = cJSON_CreateObject();
+  cJSON_AddStringToObject(root, "pair_with_sender_id", sender_mac);
+  char *json_string = cJSON_PrintUnformatted(root);
+
+  char url[256];
+  snprintf(url, sizeof(url), "%s/rest/v1/device_control?id=eq.1", SUPABASE_URL);
+
+  char bearer[256];
+  snprintf(bearer, sizeof(bearer), "Bearer %s", SUPABASE_ANON_KEY);
+
+  esp_http_client_config_t config = {
+      .url = url,
+      .method = HTTP_METHOD_PATCH,
+      .timeout_ms = 10000,
+      .buffer_size = 4096,
+      .buffer_size_tx = 4096,
+      .crt_bundle_attach = esp_crt_bundle_attach,
+  };
+  esp_http_client_handle_t client = esp_http_client_init(&config);
+  if (!client) {
+    cJSON_Delete(root);
+    free(json_string);
+    return;
+  }
+
+  esp_http_client_set_header(client, "apikey", SUPABASE_ANON_KEY);
+  esp_http_client_set_header(client, "Authorization", bearer);
+  esp_http_client_set_header(client, "Content-Type", "application/json");
+
+  esp_http_client_set_post_field(client, json_string, strlen(json_string));
+
+  esp_err_t err = esp_http_client_perform(client);
+  if (err == ESP_OK) {
+    int status_code = esp_http_client_get_status_code(client);
+    if (status_code == 200 || status_code == 204) {
+      strncpy(last_reported_mac, sender_mac, sizeof(last_reported_mac) - 1);
+      ESP_LOGI(TAG_DB, "[Control Task] Updated pair_with_sender_id to '%s' in device_control", sender_mac);
+    }
+  }
+
+  esp_http_client_cleanup(client);
+  cJSON_Delete(root);
+  free(json_string);
+}
+
 void update_sender_status_in_supabase(uint8_t battery_percent, float battery_voltage_v, float solar_voltage_v,
                                        uint16_t next_wake_sec, const char *wake_reason) {
   if (!supabase_is_online()) return;

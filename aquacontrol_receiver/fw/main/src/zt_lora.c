@@ -671,6 +671,21 @@ void task_rx(void *pvParameters)
                                 update_sender_fw_version_in_supabase(sender_ver_str);
                             }
 
+                            // Same off-task reasoning: denormalize the bound sender's MAC
+                            // into device_control.pair_with_sender_id (dedups internally
+                            // after the first report, same as fw_version above).
+                            char decoded_sender_mac_str[18];
+                            snprintf(decoded_sender_mac_str, sizeof(decoded_sender_mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+                                     packet.src_mac[0], packet.src_mac[1], packet.src_mac[2],
+                                     packet.src_mac[3], packet.src_mac[4], packet.src_mac[5]);
+                            void update_sender_pairing_task(void *param);
+                            char *sender_mac_copy = strdup(decoded_sender_mac_str);
+                            if (sender_mac_copy == NULL ||
+                                xTaskCreatePinnedToCore(update_sender_pairing_task, "upd_snd_pair", 4096, sender_mac_copy, 3, NULL, 0) != pdPASS) {
+                                free(sender_mac_copy);
+                                update_sender_pairing_in_supabase(decoded_sender_mac_str);
+                            }
+
                             // Same off-task reasoning: report the sender's battery/solar
                             // status and last-seen time into device_control so the
                             // dashboard can show them live, without blocking task_rx.
@@ -986,6 +1001,15 @@ void update_sender_status_task(void *param) {
                                       arg->next_wake_sec, arg->wake_reason);
     if (g_net_crypto_mutex) xSemaphoreGive(g_net_crypto_mutex);
     free(arg);
+    vTaskDelete(NULL);
+}
+
+void update_sender_pairing_task(void *param) {
+    char *sender_mac = (char *)param;
+    if (g_net_crypto_mutex) xSemaphoreTake(g_net_crypto_mutex, portMAX_DELAY);
+    update_sender_pairing_in_supabase(sender_mac);
+    if (g_net_crypto_mutex) xSemaphoreGive(g_net_crypto_mutex);
+    free(sender_mac);
     vTaskDelete(NULL);
 }
 
