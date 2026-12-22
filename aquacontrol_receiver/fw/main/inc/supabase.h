@@ -39,6 +39,7 @@ extern int tank_size_cm;
 extern int auto_on_level;
 extern int auto_off_level;
 void send_data_to_supabase();
+void ensure_device_control_row_exists(void);
 void read_control_state_from_supabase();
 void update_control_state_from_esp32(int new_state);
 void update_auto_control_state_from_esp32(int new_state);
