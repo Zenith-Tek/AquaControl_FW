@@ -33,6 +33,29 @@ BEGIN
 END;
 $$;
 
+-- RPC function to auto-create device_control's single row (id=1) if it was
+-- ever deleted. Runs as SECURITY DEFINER so it can look up the right
+-- user_id from user_devices (by matching this receiver's own MAC against
+-- user_devices.mac_id) despite user_devices' RLS policies restricting reads
+-- to the authenticated owner -- the firmware only ever holds the anon key.
+-- on conflict do nothing makes this a no-op if the row already exists.
+CREATE OR REPLACE FUNCTION public.ensure_device_control_row(
+  p_device_mac text
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+BEGIN
+  INSERT INTO public.device_control (id, user_id, device_id)
+  SELECT 1, ud.user_id, p_device_mac
+  FROM public.user_devices ud
+  WHERE ud.mac_id = p_device_mac
+  LIMIT 1
+  ON CONFLICT (id) DO NOTHING;
+END;
+$$;
+
 -- RPC function for reporting OTA progress/failures
 CREATE OR REPLACE FUNCTION public.report_ota_status(
   p_device_id text,

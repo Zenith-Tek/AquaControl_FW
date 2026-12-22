@@ -98,98 +98,27 @@ void send_data_to_supabase() {
 // else tries to read or PATCH it. PATCH silently matches 0 rows and still
 // returns 200 if the row was ever deleted, so without this, every future
 // status update (battery/solar/wake_reason/etc.) would succeed-but-do-nothing
-// forever. Uses PostgREST upsert with ignore-duplicates so it's a no-op (and
-// never clobbers existing state) if the row already exists. ---
+// forever. Delegates to the ensure_device_control_row() SQL function
+// (SECURITY DEFINER, see DB/functions.sql) instead of looking up user_id
+// ourselves: user_devices' RLS policies restrict reads to the authenticated
+// owner, and the firmware only ever holds the anon key, so a direct GET from
+// here would always come back empty and the row would be created with
+// user_id left NULL. The RPC runs server-side with elevated rights for this
+// one narrow insert-if-missing purpose, matching this receiver's own MAC
+// against user_devices.mac_id to find the right user_id. ---
 void ensure_device_control_row_exists(void) {
-  char user_id[48] = {0};
+  char mac_str[18];
+  get_mac_address(mac_str);
 
-  // Look up a user_id to attach the row to from user_devices (single-tenant
-  // app: just take whichever row exists). Not fatal if this fails/finds
-  // nothing -- user_id is nullable on device_control.
-  {
-    char url[256];
-    snprintf(url, sizeof(url), "%s/rest/v1/user_devices?select=user_id&limit=1", SUPABASE_URL);
-
-    esp_http_client_config_t config = {
-        .url = url,
-        .method = HTTP_METHOD_GET,
-        .timeout_ms = 10000,
-        .buffer_size = 1024,
-        .buffer_size_tx = 1024,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-    };
-    esp_http_client_handle_t client = esp_http_client_init(&config);
-    esp_http_client_set_header(client, "apikey", SUPABASE_ANON_KEY);
-    char bearer[256];
-    snprintf(bearer, sizeof(bearer), "Bearer %s", SUPABASE_ANON_KEY);
-    esp_http_client_set_header(client, "Authorization", bearer);
-
-    if (esp_http_client_open(client, 0) == ESP_OK) {
-      esp_http_client_fetch_headers(client);
-      if (esp_http_client_get_status_code(client) == 200) {
-        char response_buffer[512] = {0};
-        int read_len = esp_http_client_read_response(client, response_buffer, sizeof(response_buffer) - 1);
-        if (read_len > 0) {
-          cJSON *root = cJSON_Parse(response_buffer);
-          if (cJSON_IsArray(root) && cJSON_GetArraySize(root) > 0) {
-            cJSON *uid_json = cJSON_GetObjectItem(cJSON_GetArrayItem(root, 0), "user_id");
-            if (cJSON_IsString(uid_json)) {
-              strncpy(user_id, uid_json->valuestring, sizeof(user_id) - 1);
-            }
-          }
-          cJSON_Delete(root);
-        }
-      }
-      esp_http_client_close(client);
-    }
-    esp_http_client_cleanup(client);
-  }
-
-  // Upsert row id=1. ignore-duplicates means: insert if absent, do nothing
-  // (not even touch existing columns) if it's already there.
   cJSON *root = cJSON_CreateObject();
-  cJSON_AddNumberToObject(root, "id", 1);
-  if (user_id[0] != '\0') {
-    cJSON_AddStringToObject(root, "user_id", user_id);
-  }
+  cJSON_AddStringToObject(root, "p_device_mac", mac_str);
   char *json_string = cJSON_PrintUnformatted(root);
 
-  char url[256];
-  snprintf(url, sizeof(url), "%s/rest/v1/device_control?on_conflict=id", SUPABASE_URL);
-
-  esp_http_client_config_t config = {
-      .url = url,
-      .method = HTTP_METHOD_POST,
-      .timeout_ms = 10000,
-      .buffer_size = 1024,
-      .buffer_size_tx = 1024,
-      .crt_bundle_attach = esp_crt_bundle_attach,
-  };
-  esp_http_client_handle_t client = esp_http_client_init(&config);
-
-  esp_http_client_set_header(client, "apikey", SUPABASE_ANON_KEY);
-  char bearer[256];
-  snprintf(bearer, sizeof(bearer), "Bearer %s", SUPABASE_ANON_KEY);
-  esp_http_client_set_header(client, "Authorization", bearer);
-  esp_http_client_set_header(client, "Content-Type", "application/json");
-  esp_http_client_set_header(client, "Prefer", "resolution=ignore-duplicates,return=minimal");
-  esp_http_client_set_post_field(client, json_string, strlen(json_string));
-
-  esp_err_t err = esp_http_client_perform(client);
-  if (err == ESP_OK) {
-    int status_code = esp_http_client_get_status_code(client);
-    if (status_code == 201) {
-      ESP_LOGI(TAG_DB, "[Control Task] device_control row id=1 created (was missing)");
-    } else if (status_code == 200 || status_code == 204) {
-      ESP_LOGI(TAG_DB, "[Control Task] device_control row id=1 already exists, left untouched");
-    } else {
-      ESP_LOGW(TAG_DB, "[Control Task] ensure_device_control_row_exists unexpected status %d", status_code);
-    }
-  } else {
-    ESP_LOGE(TAG_DB, "[Control Task] ensure_device_control_row_exists failed: %s", esp_err_to_name(err));
+  esp_err_t err = supabase_post_rpc("ensure_device_control_row", json_string);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG_DB, "[Control Task] ensure_device_control_row RPC failed: %s", esp_err_to_name(err));
   }
 
-  esp_http_client_cleanup(client);
   cJSON_Delete(root);
   free(json_string);
 }
